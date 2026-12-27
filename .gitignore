@@ -1,0 +1,26 @@
+# Secrets and environment variables (NEVER commit!)
+.streamlit/secrets.toml
+.env
+.env.*
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+venv/
+.venv/
+
+# Large local model weights (download locally)
+models/
+
+# Local user database (NEVER commit!)
+data/users.db
+
+# Evaluation run outputs
+eval/results/
+
+# OS / editor files
+.DS_Store
+Thumbs.db

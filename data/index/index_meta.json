@@ -1,0 +1,155 @@
+{
+  "created_at": "2026-12-27T10:22:05.385703+00:00",
+  "pipeline_phase": 2,
+  "embed_backend": "ollama",
+  "embed_model": "bge-m3",
+  "embedding_dim": 1024,
+  "chunk_size": 900,
+  "overlap": 150,
+  "pdf_files": [
+    "ladki_bahin_gr_mr.pdf",
+    "pm_jay_guidelines_en.pdf",
+    "pm_jay_process_en.pdf",
+    "pm_jdy_faq_hi.pdf",
+    "pm_kisan_form_and_guidelines_en.pdf"
+  ],
+  "num_pdfs": 5,
+  "total_pages": 122,
+  "ocr_pages": [
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 1
+    },
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 2
+    },
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 3
+    },
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 4
+    },
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 5
+    },
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 6
+    },
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 7
+    },
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 8
+    },
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 9
+    },
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 10
+    },
+    {
+      "file": "pm_jdy_faq_hi.pdf",
+      "page": 11
+    },
+    {
+      "file": "ladki_bahin_gr_mr.pdf",
+      "page": 1
+    },
+    {
+      "file": "ladki_bahin_gr_mr.pdf",
+      "page": 2
+    },
+    {
+      "file": "ladki_bahin_gr_mr.pdf",
+      "page": 3
+    },
+    {
+      "file": "ladki_bahin_gr_mr.pdf",
+      "page": 4
+    },
+    {
+      "file": "ladki_bahin_gr_mr.pdf",
+      "page": 5
+    },
+    {
+      "file": "ladki_bahin_gr_mr.pdf",
+      "page": 6
+    },
+    {
+      "file": "ladki_bahin_gr_mr.pdf",
+      "page": 7
+    },
+    {
+      "file": "ladki_bahin_gr_mr.pdf",
+      "page": 8
+    },
+    {
+      "file": "ladki_bahin_gr_mr.pdf",
+      "page": 9
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 1
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 3
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 5
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 57
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 96
+    }
+  ],
+  "num_ocr_pages": 25,
+  "ocr_lang": "eng+hin+mar",
+  "empty_or_scanned_pages": [
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 2
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 4
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 6
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 8
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 10
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 94
+    },
+    {
+      "file": "pm_jay_guidelines_en.pdf",
+      "page": 95
+    }
+  ],
+  "num_chunks": 329,
+  "num_text_chunks": 303,
+  "num_table_chunks": 26
+}

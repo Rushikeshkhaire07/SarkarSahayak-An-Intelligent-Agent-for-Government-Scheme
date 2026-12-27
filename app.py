@@ -1,0 +1,1156 @@
+"""SarkarSahayak: An Intelligent Agent for Government Scheme Information Using Retrieval-Augmented Generation.
+
+Requires authenticated sign-in via OpenID Connect (`st.login()` / `st.logout()` / `st.user`).
+Admins manage official PDFs in `data/raw/` and run `ingest.py`. Authenticated users can type
+or speak their question or problem in English, Hindi, or Marathi and receive honest answers
+backed strictly by official government scheme documents.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+from pathlib import Path
+import threading
+from typing import Any
+import uuid
+import wave
+
+import numpy as np
+import requests
+import streamlit as st
+from streamlit.typing import ChatInputValue
+
+import auth_db
+import rag
+
+
+PROJECT_DIR = Path(__file__).resolve().parent
+DEFAULT_INDEX_DIR = PROJECT_DIR / "data" / "index"
+DEFAULT_WHISPER_DIR = PROJECT_DIR / "models" / "whisper"
+
+# Admin-tuned defaults (CPU-fast + strict honesty).
+DEFAULT_SEARCH_MODE = "hybrid"
+DEFAULT_TOP_K = 2
+DEFAULT_MIN_DENSE_SCORE = 0.35
+DEFAULT_MIN_RERANK_SCORE = 0.25
+
+LANGUAGE_LABELS = {
+    "en": "English",
+    "hi": "हिंदी",
+    "mr": "मराठी",
+}
+
+STARTER_PROMPTS = {
+    "PM-KISAN eligibility": "Who is eligible for PM-KISAN and what documents are needed?",
+    "Ayushman Bharat (PM-JAY)": "What are the benefits and process for PM-JAY?",
+    "जन धन योजना (FAQ)": "प्रधानमंत्री जन धन योजना के मुख्य लाभ क्या हैं?",
+    "लाडकी बहीण योजना": "लाडकी बहीण योजनेसाठी पात्रता अटी आणि आवश्यक कागदपत्रे कोणती आहेत?",
+}
+
+PROVIDER_DISPLAY = {
+    "google": ("Continue with Google", ":material/account_circle:"),
+    "microsoft": ("Continue with Microsoft", ":material/business:"),
+    "auth0": ("Continue with Auth0", ":material/verified_user:"),
+    "default": ("Sign in", ":material/login:"),
+}
+
+
+st.set_page_config(
+    page_title="SarkarSahayak: An Intelligent Agent for Government Scheme Information Using Retrieval-Augmented Generation",
+    page_icon=":material/account_balance:",
+    layout="centered",
+)
+
+
+def _authlib_installed() -> bool:
+    return importlib.util.find_spec("authlib") is not None
+
+
+def _get_oidc_providers() -> list[str | None]:
+    """Return configured OIDC provider names from `.streamlit/secrets.toml` `[auth]`.
+
+    Returns `[None]` for a single unnamed `[auth]` provider, `["google", ...]` for named
+    `[auth.<provider>]` tables, or `[]` when OIDC is not configured or `authlib` is missing.
+    """
+    if not _authlib_installed():
+        return []
+    try:
+        auth_cfg = st.secrets.get("auth")
+    except Exception:
+        return []
+    if not auth_cfg:
+        return []
+
+    has_shared = bool(auth_cfg.get("redirect_uri")) and bool(auth_cfg.get("cookie_secret"))
+    if not has_shared:
+        return []
+
+    named: list[str | None] = []
+    for key, val in auth_cfg.items():
+        if isinstance(val, dict) or hasattr(val, "get"):
+            if val.get("client_id") and val.get("server_metadata_url"):
+                named.append(str(key))
+    if named:
+        return named
+
+    if auth_cfg.get("client_id") and auth_cfg.get("server_metadata_url"):
+        return [None]
+    return []
+
+
+def _is_oidc_logged_in() -> bool:
+    try:
+        return bool(getattr(st.user, "is_logged_in", False))
+    except Exception:
+        return False
+
+
+def _get_current_user() -> dict[str, Any] | None:
+    """Return the signed-in user dict (local SQLite account, restored session, or OIDC), or None."""
+    if _is_oidc_logged_in():
+        email = str(getattr(st.user, "email", "") or "")
+        name = str(getattr(st.user, "name", None) or email or "Signed-in user")
+        return {"id": f"oidc_{email or name}", "name": name, "email": email, "provider": "oidc"}
+
+    local_user = st.session_state.get("auth_user")
+    if isinstance(local_user, dict) and local_user.get("email"):
+        return local_user
+
+    # Restore persistent session across browser refreshes.
+    saved_token = st.query_params.get("session")
+    if isinstance(saved_token, str) and saved_token:
+        try:
+            restored = auth_db.get_user_by_session(saved_token)
+        except Exception:
+            restored = None
+        if restored is not None:
+            st.session_state.auth_user = restored
+            if restored.get("theme_mode") in ("light", "dark"):
+                st.session_state.theme_mode = restored["theme_mode"]
+            return restored
+        # Clear invalid or expired token from URL cleanly.
+        try:
+            del st.query_params["session"]
+        except Exception:
+            pass
+    return None
+
+
+def _persist_login_session(user: dict[str, Any]) -> None:
+    st.session_state.auth_user = user
+    if user.get("theme_mode") in ("light", "dark"):
+        st.session_state.theme_mode = user["theme_mode"]
+    try:
+        raw_token = auth_db.create_session(str(user["id"]))
+        if raw_token:
+            st.query_params["session"] = raw_token
+    except Exception:
+        pass
+
+
+def _sign_out() -> None:
+    is_oidc = _is_oidc_logged_in()
+    saved_token = st.query_params.get("session")
+    if isinstance(saved_token, str) and saved_token:
+        try:
+            auth_db.revoke_session(saved_token)
+        except Exception:
+            pass
+        try:
+            del st.query_params["session"]
+        except Exception:
+            pass
+    st.session_state.pop("auth_user", None)
+    st.session_state.pop("chats_by_user", None)
+    st.session_state.pop("chat_id", None)
+    if is_oidc:
+        st.logout()
+
+
+def _init_theme_mode() -> str:
+    """Initialize per-session theme mode from the browser's detected theme when available."""
+    if "theme_mode" not in st.session_state:
+        detected = None
+        try:
+            detected = st.context.theme.type
+        except Exception:
+            detected = None
+        st.session_state.theme_mode = detected if detected in ("light", "dark") else "dark"
+    return str(st.session_state.theme_mode)
+
+
+def _toggle_theme_mode() -> None:
+    current = st.session_state.get("theme_mode", "dark")
+    new_mode = "light" if current == "dark" else "dark"
+    st.session_state.theme_mode = new_mode
+    user = st.session_state.get("auth_user")
+    if isinstance(user, dict) and user.get("id"):
+        user["theme_mode"] = new_mode
+        try:
+            auth_db.update_user_profile(str(user["id"]), theme_mode=new_mode)
+        except Exception:
+            pass
+
+
+def _apply_theme_mode(mode: str) -> None:
+    """Apply the warm editorial light or dark palette dynamically for the active session."""
+    if mode == "light":
+        palette = {
+            "bg": "#FBF9F4",
+            "sec_bg": "#F2EDE3",
+            "sb_bg": "#F4EFE6",
+            "sb_sec_bg": "#EAE3D6",
+            "text": "#1F1A14",
+            "muted": "#5E554A",
+            "border": "#E0D7C7",
+            "primary": "#C2410C",
+            "input_bg": "#FFFFFF",
+            "card_bg": "#FBF9F4",
+            "scheme": "light",
+        }
+    else:
+        palette = {
+            "bg": "#15130F",
+            "sec_bg": "#211D18",
+            "sb_bg": "#1A1713",
+            "sb_sec_bg": "#26211B",
+            "text": "#EEE8DE",
+            "muted": "#B3A99B",
+            "border": "#342E26",
+            "primary": "#C8501E",
+            "input_bg": "#211D18",
+            "card_bg": "#1A1713",
+            "scheme": "dark",
+        }
+
+    st.html(
+        f"""
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap');
+        :root, .stApp {{
+            color-scheme: {palette['scheme']};
+            --background-color: {palette['bg']};
+            --secondary-background-color: {palette['sec_bg']};
+            --text-color: {palette['text']};
+            --primary-color: {palette['primary']};
+            --border-color: {palette['border']};
+        }}
+        .stApp p, .stApp li, .stApp label, .stApp input, .stApp textarea {{
+            font-family: 'Instrument Sans', 'Noto Sans Devanagari', 'Nirmala UI', sans-serif;
+        }}
+        [data-testid="stIconMaterial"],
+        [data-testid="stIconMaterial"] * {{
+            font-family: 'Material Symbols Rounded' !important;
+        }}
+        .stApp,
+        [data-testid="stAppViewContainer"],
+        [data-testid="stMain"],
+        [data-testid="stHeader"],
+        [data-testid="stBottom"],
+        [data-testid="stBottom"] > div {{
+            background-color: {palette['bg']} !important;
+            color: {palette['text']} !important;
+        }}
+        [data-testid="stSidebar"],
+        [data-testid="stSidebarContent"] {{
+            background-color: {palette['sb_bg']} !important;
+            color: {palette['text']} !important;
+            border-right-color: {palette['border']} !important;
+        }}
+        [data-testid="stSidebarContent"] {{
+            display: flex !important;
+            flex-direction: column !important;
+            height: 100vh !important;
+        }}
+        [data-testid="stSidebarUserContent"] {{
+            display: flex !important;
+            flex-direction: column !important;
+            flex: 1 1 auto !important;
+            min-height: calc(100vh - 2rem) !important;
+        }}
+        [data-testid="stSidebarUserContent"] > div,
+        [data-testid="stSidebarUserContent"] > div > [data-testid="stVerticalBlock"] {{
+            display: flex !important;
+            flex-direction: column !important;
+            flex: 1 1 auto !important;
+            min-height: 100% !important;
+        }}
+        .st-key-sidebar_profile_footer {{
+            margin-top: auto !important;
+            position: sticky !important;
+            bottom: 0 !important;
+            background-color: {palette['sb_bg']} !important;
+            padding-top: 0.75rem !important;
+            padding-bottom: 0.25rem !important;
+            z-index: 2 !important;
+        }}
+        .stApp h1, .stApp h2, .stApp h3, .stApp h4,
+        .stApp p, .stApp label, .stApp span, .stApp li,
+        [data-testid="stSidebar"] p,
+        [data-testid="stSidebar"] label,
+        [data-testid="stSidebar"] span {{
+            color: {palette['text']};
+        }}
+        [data-testid="stCaptionContainer"],
+        [data-testid="stCaptionContainer"] p,
+        [data-testid="stCaptionContainer"] span {{
+            color: {palette['muted']} !important;
+        }}
+        [data-testid="stVerticalBlockBorderWrapper"],
+        [data-testid="stExpander"] details,
+        [data-testid="stExpander"] summary,
+        [data-testid="stPopoverBody"] {{
+            background-color: {palette['card_bg']};
+            border-color: {palette['border']} !important;
+            color: {palette['text']};
+        }}
+        [data-testid="stPopover"] button {{
+            background-color: {palette['sb_sec_bg']} !important;
+            border-color: {palette['border']} !important;
+            color: {palette['text']} !important;
+        }}
+        [data-testid="stTextInputRootElement"],
+        [data-testid="stTextInputRootElement"] > div,
+        [data-testid="stTextInput"] input,
+        [data-testid="stChatInput"] > div,
+        [data-testid="stChatInput"] textarea,
+        [data-testid="stSelectbox"] div[data-baseweb="select"] > div {{
+            background-color: {palette['input_bg']} !important;
+            border-color: {palette['border']} !important;
+            color: {palette['text']} !important;
+        }}
+        [data-testid="stTextInputRootElement"] button,
+        [data-testid="stTextInput"] button {{
+            background-color: transparent !important;
+            color: {palette['muted']} !important;
+        }}
+        [data-testid="stTextInputRootElement"] button [data-testid="stIconMaterial"],
+        [data-testid="stTextInput"] button [data-testid="stIconMaterial"],
+        [data-testid="stTextInputRootElement"] button span {{
+            color: {palette['muted']} !important;
+        }}
+        [data-testid="stChatInput"] textarea::placeholder,
+        [data-testid="stTextInput"] input::placeholder {{
+            color: {palette['muted']} !important;
+        }}
+        [data-testid="stBaseButton-primary"],
+        button[kind="primary"],
+        button[kind="primaryFormSubmit"] {{
+            background-color: {palette['primary']} !important;
+            border-color: {palette['primary']} !important;
+            color: #FFFFFF !important;
+        }}
+        [data-testid="stBaseButton-primary"] *,
+        button[kind="primary"] *,
+        button[kind="primaryFormSubmit"] * {{
+            color: #FFFFFF !important;
+        }}
+        [data-testid="stBaseButton-secondary"],
+        button[kind="secondary"] {{
+            background-color: {palette['sec_bg']} !important;
+            border-color: {palette['border']} !important;
+            color: {palette['text']} !important;
+        }}
+        [data-testid="stButtonGroup"] button {{
+            background-color: {palette['sec_bg']} !important;
+            border-color: {palette['border']} !important;
+            color: {palette['text']} !important;
+        }}
+        [data-testid="stButtonGroup"] button[aria-checked="true"] {{
+            background-color: {palette['card_bg']} !important;
+            border-color: {palette['primary']} !important;
+            color: {palette['primary']} !important;
+        }}
+        [data-testid="stButtonGroup"] button[aria-checked="true"] * {{
+            color: {palette['primary']} !important;
+        }}
+        [data-testid="stChatMessage"] {{
+            background-color: transparent !important;
+        }}
+        [data-testid="stChatMessageAvatarUser"] {{
+            background-color: {palette['sec_bg']} !important;
+        }}
+        </style>
+        """
+    )
+
+
+def _render_theme_button(key: str, *, width: str = "content") -> None:
+    is_dark = st.session_state.get("theme_mode", "dark") == "dark"
+    label = "Light mode" if is_dark else "Dark mode"
+    icon = ":material/light_mode:" if is_dark else ":material/dark_mode:"
+    st.button(
+        label,
+        icon=icon,
+        type="secondary",
+        key=key,
+        width=width,
+        on_click=_toggle_theme_mode,
+    )
+
+
+def _render_login_page(providers: list[str | None]) -> None:
+    """Render a clean Sign in / Register authentication page."""
+    st.space("small")
+    _, center, _ = st.columns([1, 2.8, 1])
+    with center:
+        st.title("SarkarSahayak", text_alignment="center")
+        st.markdown(
+            "**An Intelligent Agent for Government Scheme Information Using Retrieval-Augmented Generation**",
+            text_alignment="center",
+        )
+        st.caption(
+            "Ask questions or describe your problem in English, हिंदी, or मराठी. "
+            "Honest answers backed strictly by official government scheme documents.",
+            text_alignment="center",
+        )
+        st.space("small")
+
+        with st.container(border=True):
+            with st.container(horizontal_alignment="center"):
+                auth_mode = st.segmented_control(
+                    "Authentication mode",
+                    options=["signin", "register"],
+                    format_func=lambda k: "Sign in" if k == "signin" else "Register",
+                    default="signin",
+                    label_visibility="collapsed",
+                    key="auth_mode",
+                )
+            if auth_mode is None:
+                auth_mode = "signin"
+
+            if auth_mode == "signin":
+                st.subheader("Welcome back", anchor=False, text_alignment="center")
+                with st.form("signin_form", border=False):
+                    email = st.text_input("Email address", placeholder="you@example.com", key="signin_email")
+                    password = st.text_input("Password", type="password", placeholder="Enter your password", key="signin_password")
+                    submitted = st.form_submit_button(
+                        "Sign in",
+                        icon=":material/login:",
+                        type="primary",
+                        width="stretch",
+                    )
+                if submitted:
+                    ok, msg, user = auth_db.authenticate_user(email, password)
+                    if ok and user is not None:
+                        _persist_login_session(user)
+                        st.rerun()
+                    else:
+                        st.error(msg, icon=":material/error:")
+            else:
+                st.subheader("Create your account", anchor=False, text_alignment="center")
+                with st.form("register_form", border=False):
+                    full_name = st.text_input("Full name", placeholder="Enter your full name", key="reg_name")
+                    reg_email = st.text_input("Email address", placeholder="you@example.com", key="reg_email")
+                    reg_password = st.text_input(
+                        "Password",
+                        type="password",
+                        placeholder="At least 8 characters",
+                        key="reg_password",
+                    )
+                    confirm_pw = st.text_input(
+                        "Confirm password",
+                        type="password",
+                        placeholder="Re-enter your password",
+                        key="reg_confirm",
+                    )
+                    reg_submitted = st.form_submit_button(
+                        "Create account",
+                        icon=":material/person_add:",
+                        type="primary",
+                        width="stretch",
+                    )
+                if reg_submitted:
+                    ok, msg, user = auth_db.register_user(full_name, reg_email, reg_password, confirm_pw)
+                    if ok and user is not None:
+                        user["theme_mode"] = st.session_state.get("theme_mode", "dark")
+                        try:
+                            auth_db.update_user_profile(str(user["id"]), theme_mode=user["theme_mode"])
+                        except Exception:
+                            pass
+                        _persist_login_session(user)
+                        st.rerun()
+                    else:
+                        st.error(msg, icon=":material/error:")
+
+            # Show optional OIDC SSO buttons only when configured in `.streamlit/secrets.toml`.
+            if providers:
+                st.divider(gap="small")
+                st.caption("Or continue with", text_alignment="center")
+                for prov in providers:
+                    if prov is None:
+                        label, icon = PROVIDER_DISPLAY["default"]
+                        if st.button(label, icon=icon, width="stretch", key="oidc_default"):
+                            st.login()
+                    else:
+                        label, icon = PROVIDER_DISPLAY.get(
+                            prov.lower(),
+                            (f"Continue with {prov.capitalize()}", ":material/login:"),
+                        )
+                        if st.button(label, icon=icon, width="stretch", key=f"oidc_{prov}"):
+                            st.login(prov)
+
+        st.space("small")
+        with st.container(horizontal=True, horizontal_alignment="center", gap="small"):
+            st.badge("Secure sign-in", icon=":material/verified_user:", color="blue")
+            st.badge("English · हिंदी · मराठी", icon=":material/translate:", color="gray")
+            st.badge("Official PDFs only", icon=":material/verified:", color="green")
+
+
+def _index_fingerprint(index_dir: Path) -> tuple[float, float]:
+    emb = index_dir / "embeddings.npz"
+    chunks = index_dir / "chunks.json"
+    return (
+        emb.stat().st_mtime if emb.exists() else 0.0,
+        chunks.stat().st_mtime if chunks.exists() else 0.0,
+    )
+
+
+@st.cache_resource(show_spinner="Loading official scheme documents...")
+def load_cached_index(index_dir_str: str, fingerprint: tuple[float, float]) -> dict[str, Any]:
+    index_dir = Path(index_dir_str)
+    embeddings, chunks, meta = rag.load_index(index_dir)
+    bm25_index = None
+    try:
+        bm25_index = rag.build_bm25_index(chunks)
+    except Exception:
+        bm25_index = None
+    return {
+        "embeddings": embeddings,
+        "chunks": chunks,
+        "meta": meta,
+        "bm25_index": bm25_index,
+    }
+
+
+@st.cache_resource(show_spinner="Preparing offline voice recognition...")
+def load_cached_whisper(model_size: str, download_root_str: str) -> Any:
+    from faster_whisper import WhisperModel
+
+    Path(download_root_str).mkdir(parents=True, exist_ok=True)
+    return WhisperModel(
+        model_size,
+        device="cpu",
+        compute_type="int8",
+        download_root=download_root_str,
+    )
+
+
+def _wav_bytes_to_float32_mono_16k(audio_bytes: bytes) -> np.ndarray:
+    """Decode PCM WAV bytes into a mono 16 kHz float32 NumPy array (bypasses PyAV)."""
+    with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+        channels = wf.getnchannels()
+        sample_width = wf.getsampwidth()
+        sample_rate = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+
+    if sample_width == 2:
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sample_width == 4:
+        samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    elif sample_width == 1:
+        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sample_width} bytes")
+
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1)
+
+    if sample_rate != 16000 and samples.size > 0:
+        target_len = max(1, int(round(samples.size * 16000 / sample_rate)))
+        samples = np.interp(
+            np.linspace(0, samples.size - 1, target_len),
+            np.arange(samples.size),
+            samples,
+        ).astype(np.float32)
+
+    return samples
+
+
+def transcribe_audio_bytes(
+    audio_bytes: bytes,
+    *,
+    model_size: str,
+    language: str,
+) -> tuple[str, str]:
+    """Transcribe recorded WAV bytes locally using faster-whisper."""
+    audio_array = _wav_bytes_to_float32_mono_16k(audio_bytes)
+    if audio_array.size == 0:
+        return "", language if language != "auto" else "en"
+    model = load_cached_whisper(model_size, str(DEFAULT_WHISPER_DIR))
+    segments, info = model.transcribe(
+        audio_array,
+        language=None if language == "auto" else language,
+        beam_size=1,
+        vad_filter=True,
+    )
+    text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+    detected = getattr(info, "language", None) or (language if language != "auto" else "en")
+    return text, detected
+
+
+@st.cache_resource(show_spinner=False)
+def warm_ollama_once(embed_model: str, llm_model: str, ollama_url: str) -> bool:
+    threading.Thread(
+        target=rag.warm_models,
+        kwargs={"embed_model": embed_model, "llm_model": llm_model, "ollama_url": ollama_url},
+        daemon=True,
+    ).start()
+    return True
+
+
+@st.cache_data(ttl=600, max_entries=128, show_spinner=False)
+def cached_retrieve(
+    question_norm: str,
+    index_fp: tuple[float, float],
+    index_dir_str: str,
+    mode: str,
+    top_k: int,
+    embed_model: str,
+    ollama_url: str,
+) -> list[dict[str, Any]]:
+    data = load_cached_index(index_dir_str, index_fp)
+    return rag.retrieve(
+        question_norm,
+        data["embeddings"],
+        data["chunks"],
+        mode=mode,
+        top_k=top_k,
+        candidate_k=rag.DEFAULT_CANDIDATE_K,
+        bm25_index=data["bm25_index"],
+        embed_model=embed_model,
+        ollama_url=ollama_url,
+    )
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def check_ollama_status(ollama_url: str) -> bool:
+    try:
+        return requests.get(f"{ollama_url.rstrip('/')}/api/tags", timeout=2).status_code == 200
+    except requests.RequestException:
+        return False
+
+
+def _match_strength(src: dict[str, Any], mode: str) -> tuple[float, str]:
+    if "rerank_score" in src:
+        val = float(min(max(src["rerank_score"], 0.0), 1.0))
+    elif mode == "bm25":
+        val = min(max(float(src.get("bm25_score", src.get("score", 0.0))) / 10.0, 0.0), 1.0)
+    elif "rrf_score" in src:
+        val = min(max(float(src["rrf_score"]) / 0.035, 0.0), 1.0)
+    else:
+        val = min(max(float(src.get("dense_score", src.get("score", 0.0))), 0.0), 1.0)
+
+    if val >= 0.70:
+        return val, "Strong match"
+    if val >= 0.35:
+        return val, "Good match"
+    return val, "Partial match"
+
+
+@st.dialog("Official document excerpt", width="medium", position="right")
+def show_source_drawer(src: dict[str, Any], mode: str) -> None:
+    pct, label = _match_strength(src, mode)
+    st.markdown(f"### {src['file']} — Page {src['page']}")
+    with st.container(horizontal=True, gap="xsmall"):
+        if src.get("chunk_type") == "table":
+            st.badge("Table", icon=":material/table_chart:", color="blue")
+        if src.get("ocr_used"):
+            st.badge("Scanned page", icon=":material/scanner:", color="orange")
+        st.badge(label, color="green" if pct >= 0.7 else "gray")
+    st.progress(pct)
+    st.markdown(src["text"])
+
+
+def _render_sources(sources: list[dict[str, Any]], *, msg_id: str, mode: str) -> None:
+    if not sources:
+        return
+    with st.expander(
+        f"View official sources ({len(sources)})",
+        icon=":material/menu_book:",
+        expanded=False,
+    ):
+        for idx, src in enumerate(sources, start=1):
+            pct, strength = _match_strength(src, mode)
+            is_table = src.get("chunk_type") == "table"
+            is_ocr = bool(src.get("ocr_used", False))
+
+            with st.container(border=True, key=f"src_{msg_id}_{idx}"):
+                left, right = st.columns([3, 1], vertical_alignment="center")
+                with left:
+                    st.markdown(f"**{src['file']} · Page {src['page']}**")
+                    with st.container(horizontal=True, gap="xsmall"):
+                        st.badge(strength, color="green" if pct >= 0.7 else "gray")
+                        if is_table:
+                            st.badge("Table", icon=":material/table_chart:", color="blue")
+                        if is_ocr:
+                            st.badge("Scanned page", icon=":material/scanner:", color="orange")
+                with right:
+                    st.button(
+                        "Read full",
+                        type="tertiary",
+                        key=f"read_{msg_id}_{idx}",
+                        on_click=show_source_drawer,
+                        args=(src, mode),
+                        width="stretch",
+                    )
+
+                st.progress(pct)
+                preview = src["text"]
+                if not is_table and len(preview) > 260:
+                    preview = preview[:260].rstrip() + "..."
+                st.markdown(preview)
+
+
+def _on_feedback_change(user_id: str, msg: dict[str, Any]) -> None:
+    rating = st.session_state.get(f"feedback_{msg['id']}")
+    msg["feedback"] = rating
+    try:
+        auth_db.save_message_feedback(user_id, str(msg["id"]), rating)
+    except Exception:
+        pass
+
+
+def _render_assistant_message(msg: dict[str, Any], *, user_id: str) -> None:
+    lang_code = msg.get("language", "en")
+    lang_label = LANGUAGE_LABELS.get(lang_code, lang_code)
+    abstained = bool(msg.get("abstained"))
+    dropped = msg.get("dropped_citations") or []
+
+    if abstained:
+        st.info(
+            msg["content"],
+            icon=":material/search_off:",
+            title="No confirmed answer found in official documents",
+        )
+        st.caption(
+            "I only answer from verified official scheme documents and will never guess. "
+            "Try asking with different words or about another scheme."
+        )
+    else:
+        st.markdown(msg["content"])
+        with st.container(horizontal=True, gap="xsmall"):
+            st.badge("Based on official documents", icon=":material/verified:", color="green")
+            st.badge(lang_label, icon=":material/translate:", color="gray")
+        if dropped:
+            st.caption(
+                "Note: An unverified reference was automatically removed so you only see confirmed sources."
+            )
+
+    if not abstained:
+        _render_sources(msg.get("sources", []), msg_id=msg["id"], mode=msg.get("mode", DEFAULT_SEARCH_MODE))
+
+    fb_key = f"feedback_{msg['id']}"
+    if fb_key not in st.session_state and msg.get("feedback") in (0, 1):
+        st.session_state[fb_key] = int(msg["feedback"])
+    rating = st.feedback(
+        "thumbs",
+        key=fb_key,
+        persist_state="session",
+        on_change=_on_feedback_change,
+        args=(user_id, msg),
+    )
+    if rating is not None:
+        st.caption("Thank you for your feedback." if rating == 1 else "Thanks — noted for review.")
+
+
+def _init_chat_state(user_id: str) -> tuple[dict[str, list[dict[str, Any]]], str]:
+    all_chats: dict[str, dict[str, list[dict[str, Any]]]] = st.session_state.setdefault("chats_by_user", {})
+    if user_id not in all_chats:
+        try:
+            all_chats[user_id] = auth_db.load_user_chats(user_id)
+        except Exception:
+            all_chats[user_id] = {}
+    chats = all_chats[user_id]
+    if "chat_id" not in st.session_state or st.session_state.chat_id not in chats:
+        new_id = uuid.uuid4().hex
+        chats[new_id] = []
+        st.session_state.chat_id = new_id
+    return chats, st.session_state.chat_id
+
+
+def _open_chat(chat_id: str) -> None:
+    st.session_state.chat_id = chat_id
+
+
+def _new_chat(user_id: str) -> None:
+    all_chats = st.session_state.setdefault("chats_by_user", {})
+    chats = all_chats.setdefault(user_id, {})
+    current = st.session_state.get("chat_id")
+    if current and current in chats and not chats.get(current):
+        return
+    new_id = uuid.uuid4().hex
+    chats[new_id] = []
+    st.session_state.chat_id = new_id
+
+
+# ==============================================================================
+# THEME & AUTHENTICATION GATE (Sign in / Register required)
+# ==============================================================================
+active_theme = _init_theme_mode()
+_apply_theme_mode(active_theme)
+
+with st.container(horizontal=True, horizontal_alignment="right", key="top_right_theme"):
+    _render_theme_button(key="theme_toggle_global")
+
+oidc_providers = _get_oidc_providers()
+current_user = _get_current_user()
+
+if current_user is None:
+    _render_login_page(oidc_providers)
+    st.stop()
+
+
+# --- Initialize per-user chat state & load admin-prepared official scheme index ---
+current_user_id = str(current_user["id"])
+chats, open_chat_id = _init_chat_state(current_user_id)
+messages = chats[open_chat_id]
+
+index_dir = Path(st.session_state.get("index_dir_override", str(DEFAULT_INDEX_DIR)))
+ollama_url = rag.DEFAULT_OLLAMA_URL
+llm_model = rag.DEFAULT_LLM_MODEL
+
+index_data: dict[str, Any] | None = None
+fp = _index_fingerprint(index_dir)
+if fp != (0.0, 0.0):
+    try:
+        index_data = load_cached_index(str(index_dir), fp)
+    except Exception:
+        index_data = None
+
+assistant_online = check_ollama_status(ollama_url)
+if assistant_online and index_data is not None:
+    warm_ollama_once(
+        index_data["meta"].get("embed_model", rag.DEFAULT_EMBED_MODEL),
+        llm_model,
+        ollama_url,
+    )
+
+
+# --- Minimal citizen-friendly sidebar (NO upload controls!) ---
+with st.sidebar:
+    st.button(
+        "New question",
+        icon=":material/add:",
+        width="stretch",
+        type="primary",
+        on_click=_new_chat,
+        args=(current_user_id,),
+    )
+
+    recent_ids = [cid for cid in reversed(list(chats.keys())) if chats[cid]]
+    st.caption("Past searches")
+    if recent_ids:
+        with st.container(height=280, border=False, gap=None):
+            for cid in recent_ids[:30]:
+                first_text = chats[cid][0]["content"].strip().replace("\n", " ")
+                title = first_text[:34] + ("..." if len(first_text) > 34 else "")
+                label = f"**{title}**" if cid == open_chat_id else title
+                st.button(
+                    label,
+                    type="tertiary",
+                    wrap=False,
+                    width="stretch",
+                    key=f"chat_btn_{cid}",
+                    on_click=_open_chat,
+                    args=(cid,),
+                )
+    else:
+        st.caption("No past searches yet.")
+
+    if index_data is not None:
+        pdf_files = index_data["meta"].get("pdf_files", [])
+        with st.expander(f"Covered schemes ({len(pdf_files)})", icon=":material/library_books:", expanded=False):
+            for fname in pdf_files:
+                st.caption(f"• {fname}")
+
+    with st.container(key="sidebar_profile_footer"):
+        profile_name = str(current_user.get("name") or "User").strip()
+        profile_email = str(current_user.get("email") or "").strip()
+        _name_parts = [p for p in profile_name.split() if p]
+        if not _name_parts:
+            profile_initials = "U"
+        elif len(_name_parts) == 1:
+            profile_initials = _name_parts[0][:2].upper()
+        else:
+            profile_initials = (_name_parts[0][0] + _name_parts[-1][0]).upper()
+        provider_label = "Verified SSO account" if current_user.get("provider") == "oidc" else "Signed-in account"
+
+        with st.container(border=True, key="sidebar_profile_card"):
+            with st.popover(
+                f"**{profile_name}**",
+                icon=":material/account_circle:",
+                width="stretch",
+            ):
+                with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+                    st.badge(profile_initials, color="orange")
+                    with st.container(gap=None):
+                        st.markdown(f"**{profile_name}**")
+                        if profile_email:
+                            st.caption(profile_email)
+                st.caption(provider_label)
+                if prev := current_user.get("previous_login_at"):
+                    st.caption(f"Last login: {prev[:16].replace('T', ' ')} UTC")
+                if current_user.get("provider") == "local":
+                    with st.form("edit_profile_form", border=False):
+                        new_name = st.text_input("Display name", value=profile_name, key="prof_edit_name")
+                        new_loc = st.text_input(
+                            "State / District (optional)",
+                            value=str(current_user.get("location") or ""),
+                            placeholder="e.g., Pune, Maharashtra",
+                            key="prof_edit_loc",
+                        )
+                        if st.form_submit_button("Save details", width="stretch", type="primary"):
+                            updated = auth_db.update_user_profile(
+                                current_user_id,
+                                name=new_name,
+                                location=new_loc,
+                            )
+                            if updated is not None:
+                                st.session_state.auth_user = {
+                                    **current_user,
+                                    **updated,
+                                }
+                                st.success("Profile saved.")
+                                st.rerun()
+                st.divider(gap="small")
+                st.button(
+                    "Sign out",
+                    icon=":material/logout:",
+                    type="secondary",
+                    width="stretch",
+                    key="profile_signout_btn",
+                    on_click=_sign_out,
+                )
+            if current_user.get("location"):
+                st.caption(f"{profile_email} · {current_user['location']}" if profile_email else current_user["location"])
+            elif profile_email:
+                st.caption(profile_email)
+        st.caption("Official scheme documents only.")
+
+
+# --- Calm, welcoming header ---
+st.title("SarkarSahayak", text_alignment="center")
+st.markdown(
+    "**An Intelligent Agent for Government Scheme Information Using Retrieval-Augmented Generation**",
+    text_alignment="center",
+)
+st.caption(
+    "Type or speak your question or problem in English, हिंदी, or मराठी. "
+    "I give honest answers using only official government scheme documents.",
+    text_alignment="center",
+)
+
+with st.container(horizontal=True, horizontal_alignment="center", gap="small"):
+    if index_data is not None:
+        num_pdfs = index_data["meta"].get("num_pdfs", 0)
+        st.badge(
+            f"{num_pdfs} official scheme PDF{'s' if num_pdfs != 1 else ''}",
+            icon=":material/verified:",
+            color="green",
+        )
+    else:
+        st.badge("Documents being prepared", icon=":material/schedule:", color="orange")
+
+    if assistant_online:
+        st.badge("Ready to help", icon=":material/check_circle:", color="green")
+    else:
+        st.badge("Service offline", icon=":material/power_off:", color="red")
+
+st.space("small")
+
+
+# --- Empty/admin-pending state ---
+if index_data is None:
+    st.info(
+        "Official government scheme documents are being added to this system. "
+        "Please check back once they are ready.",
+        icon=":material/hourglass_top:",
+        title="Service is being prepared",
+    )
+
+
+# --- Replay chat history ---
+for msg in messages:
+    with st.chat_message(msg["role"]):
+        if msg["role"] == "user":
+            if msg.get("via_voice"):
+                v_label = LANGUAGE_LABELS.get(msg.get("voice_lang", ""), "")
+                st.caption(f":material/mic: Voice ({v_label})" if v_label else ":material/mic: Voice")
+            st.markdown(msg["content"])
+        else:
+            _render_assistant_message(msg, user_id=current_user_id)
+
+
+# --- Persistent bottom input (typed OR spoken offline via Whisper) ---
+submission: ChatInputValue | str | None = st.chat_input(
+    "Type or tap the mic to ask in English, हिंदी, or मराठी...",
+    accept_audio=True,
+    audio_sample_rate=16000,
+    submit_mode="disable",
+    disabled=(index_data is None) or (not assistant_online),
+    key="chat_input",
+)
+
+prompt: str | None = None
+via_voice = False
+detected_voice_lang = ""
+
+if submission and index_data is not None:
+    if isinstance(submission, str):
+        typed_text = submission.strip()
+        audio_file = None
+    else:
+        typed_text = (submission.text or "").strip()
+        audio_file = submission.audio
+
+    transcript = ""
+    if audio_file is not None:
+        via_voice = True
+        with st.spinner("Listening to your voice message..."):
+            try:
+                transcript, detected_voice_lang = transcribe_audio_bytes(
+                    audio_file.getvalue(),
+                    model_size="base",
+                    language="auto",
+                )
+            except Exception as exc:
+                st.error(f"Couldn't understand the audio: {exc}", title="Voice input error")
+
+    combined = " ".join(part for part in (typed_text, transcript) if part).strip()
+    if via_voice and not combined:
+        st.warning(
+            "I couldn't hear clear speech. Please try speaking closer to the mic or type your question.",
+            icon=":material/mic_off:",
+            title="No speech detected",
+        )
+    elif combined:
+        prompt = combined
+
+# Quick-start suggestions when the chat is empty
+if not messages and index_data is not None and assistant_online:
+    slot = st.empty()
+    with slot.container():
+        st.space("small")
+        st.caption("Try asking one of these:", text_alignment="center")
+        with st.container(horizontal_alignment="center"):
+            picked = st.pills(
+                "Common questions",
+                options=list(STARTER_PROMPTS.keys()),
+                label_visibility="collapsed",
+                key=f"starter_{open_chat_id}",
+            )
+    if picked:
+        prompt = STARTER_PROMPTS[picked]
+    if prompt:
+        slot.empty()
+
+if prompt and index_data is not None:
+    user_msg_obj = {
+        "id": uuid.uuid4().hex,
+        "role": "user",
+        "content": prompt,
+        "via_voice": via_voice,
+        "voice_lang": detected_voice_lang,
+    }
+    messages.append(user_msg_obj)
+    chats[open_chat_id] = chats.pop(open_chat_id)
+    try:
+        auth_db.save_chat_message(current_user_id, open_chat_id, user_msg_obj)
+    except Exception:
+        pass
+
+    with st.chat_message("user"):
+        if via_voice:
+            v_label = LANGUAGE_LABELS.get(detected_voice_lang, "")
+            st.caption(f":material/mic: Voice ({v_label})" if v_label else ":material/mic: Voice")
+        st.markdown(prompt)
+
+    with st.chat_message("assistant"):
+        embed_model = index_data["meta"].get("embed_model", rag.DEFAULT_EMBED_MODEL)
+        lang = rag.detect_language(prompt)
+        retrieved: list[dict[str, Any]] | None = None
+
+        with st.spinner("Checking official scheme documents..."):
+            try:
+                retrieved = cached_retrieve(
+                    prompt.strip(),
+                    fp,
+                    str(index_dir),
+                    DEFAULT_SEARCH_MODE,
+                    DEFAULT_TOP_K,
+                    embed_model,
+                    ollama_url,
+                )
+            except Exception:
+                st.error(
+                    "Sorry, I couldn't check the official documents right now. Please try again in a moment.",
+                    title="Unable to answer right now",
+                )
+
+        if retrieved is not None:
+            msg_id = uuid.uuid4().hex
+            if not retrieved or rag.is_low_confidence(
+                retrieved[0],
+                DEFAULT_SEARCH_MODE,
+                min_score=DEFAULT_MIN_DENSE_SCORE,
+                min_rerank_score=DEFAULT_MIN_RERANK_SCORE,
+            ):
+                idk_msg = {
+                    "id": msg_id,
+                    "role": "assistant",
+                    "content": rag.IDK_MESSAGES.get(lang, rag.IDK_MESSAGES["en"]),
+                    "language": lang,
+                    "mode": DEFAULT_SEARCH_MODE,
+                    "abstained": True,
+                    "citations": [],
+                    "dropped_citations": [],
+                    "sources": [],
+                }
+                messages.append(idk_msg)
+                try:
+                    auth_db.save_chat_message(current_user_id, open_chat_id, idk_msg)
+                except Exception:
+                    pass
+                st.rerun()
+            else:
+                system_prompt, user_prompt = rag.build_prompt(prompt, retrieved, lang)
+                try:
+                    # Devanagari uses more tokens per word than English, so prevent mid-word cutoff.
+                    max_tokens = 384 if lang in ("mr", "hi") else rag.DEFAULT_NUM_PREDICT
+                    stream = rag.generate_ollama_stream(
+                        system_prompt,
+                        user_prompt,
+                        model=llm_model,
+                        ollama_url=ollama_url,
+                        num_predict=max_tokens,
+                    )
+                    raw_answer = str(st.write_stream(stream)).strip()
+                    cleaned_answer, valid_citations, dropped_citations = rag.verify_citations(
+                        raw_answer,
+                        retrieved,
+                    )
+                    abstained = not cleaned_answer.strip() or rag.is_abstention(cleaned_answer, lang)
+                    assistant_msg = {
+                        "id": msg_id,
+                        "role": "assistant",
+                        "content": cleaned_answer if cleaned_answer.strip() else rag.IDK_MESSAGES.get(lang, rag.IDK_MESSAGES["en"]),
+                        "language": lang,
+                        "mode": DEFAULT_SEARCH_MODE,
+                        "abstained": abstained,
+                        "citations": valid_citations,
+                        "dropped_citations": dropped_citations,
+                        "sources": retrieved,
+                    }
+                    messages.append(assistant_msg)
+                    try:
+                        auth_db.save_chat_message(current_user_id, open_chat_id, assistant_msg)
+                    except Exception:
+                        pass
+                    st.rerun()
+                except Exception:
+                    st.error(
+                        "Sorry, I couldn't finish writing the answer right now. Please try again in a moment.",
+                        title="Unable to answer right now",
+                    )

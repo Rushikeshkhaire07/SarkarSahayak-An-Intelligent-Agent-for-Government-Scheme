@@ -1,0 +1,22 @@
+# Phase 1: Basic CLI RAG pipeline
+pymupdf>=1.24.0
+numpy>=1.26.0
+requests>=2.31.0
+
+# Phase 2: OCR fallback for scanned pages
+pytesseract>=0.3.10
+pillow>=10.0.0
+
+# Phase 4: Hybrid BM25 + bge-reranker-v2-m3 (ONNX, no PyTorch required)
+rank-bm25>=0.2.2
+onnxruntime>=1.18.0
+tokenizers>=0.20.0
+huggingface_hub>=0.24.0
+
+# Phase 5: Web UI (use streamlit[auth] for optional Google/OIDC sign-in)
+streamlit>=1.36.0
+# Optional for real OIDC sign-in via st.login():
+# authlib>=1.3.2
+
+# Offline voice input (local Whisper STT, INT8 CPU)
+faster-whisper>=1.1.0
