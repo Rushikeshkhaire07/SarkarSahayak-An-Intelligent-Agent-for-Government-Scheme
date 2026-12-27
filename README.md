@@ -1,134 +1,376 @@
-# SarkarSahayak: An Intelligent Agent for Government Scheme Information Using Retrieval-Augmented Generation
+# SarkarSahayak
 
-A local-first RAG assistant that answers questions about government schemes in **English**, **Hindi**, and **Marathi** using **only** the PDFs placed in `data/raw/`. Built without LangChain or LlamaIndex so every step is simple, transparent, and easy to inspect.
+### An Intelligent Agent for Government Scheme Information
 
----
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-App-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
+[![RAG](https://img.shields.io/badge/Architecture-RAG-4CAF50)](#architecture)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-## Features
+**SarkarSahayak** is a local-first, multilingual Retrieval-Augmented Generation (RAG) assistant for discovering information from official government scheme documents. It answers in **English, Hindi, and Marathi**, provides page-level source citations, and abstains when the supplied documents do not support an answer.
 
-- **Digital + scanned PDFs:** Uses PyMuPDF for digital text and falls back to **Tesseract OCR** (`eng+hin+mar`) for scanned or low-text pages.
-- **Intact tables & metadata:** Detects tables with PyMuPDF, stores each table as one Markdown chunk (with its nearby heading), prevents duplicating table rows in prose chunks, and saves `file`, `page`, `chunk_type`, and `ocr_used` for every chunk.
-- **Cross-lingual hybrid search + reranking:**
-  1. **Dense search:** `bge-m3` embeddings (via Ollama) + **NumPy** cosine similarity.
-  2. **Keyword search:** **rank-bm25** with a Unicode/Devanagari-aware tokenizer (keeps full Hindi/Marathi words and strips danda `।` / `॥`).
-  3. **Fusion:** Reciprocal Rank Fusion (RRF).
-  4. **Reranking:** **`bge-reranker-v2-m3`** (INT8 ONNX via `onnxruntime` + `tokenizers` — no PyTorch required).
-- **Strict grounding:** Answers only from retrieved passages using **Ollama**, cites `[filename, p. page]`, replies in the question's language, and says `"I don't know"` (in English, Hindi, or Marathi) when the documents do not contain the answer.
-- **Evaluation suite:** `eval.py` reads `eval/questions.csv` and compares `dense`, `hybrid`, and `hybrid_rerank` side-by-side.
-- **Streamlit UI:** Chat interface with retrieval-mode switcher, clear `"I don't know"` state, and expandable source passages showing file, page, scores, chunk type, and OCR flag.
+> The application uses the PDFs placed in `data/raw/` as its knowledge source. It does not claim to provide verified information for documents that have not been added or ingested.
 
 ---
 
+## Why SarkarSahayak
 
-## Stack
+Government scheme websites and PDFs can be lengthy, technical, and difficult to navigate. SarkarSahayak turns a document collection into a transparent conversational interface with:
 
-Python · PyMuPDF · Tesseract OCR · BGE-M3 (Ollama) · NumPy · rank-bm25 · `bge-reranker-v2-m3` (INT8 ONNX) · Ollama · Streamlit
+- Document-grounded responses
+- Multilingual questions and answers
+- Page-level source references
+- Offline voice transcription
+- Retrieval modes that can be compared
+- Explicit “I don't know” behavior
+- Local authentication and persistent chat history
+
+## Key Features
+
+### Grounded Retrieval
+
+- Answers only from retrieved passages
+- Adds citations such as `[filename.pdf, p. 7]`
+- Shows retrieved passages, retrieval scores, chunk type, and OCR status
+- Removes unverified citations from generated answers
+
+### Multilingual Support
+
+- English, Hindi, and Marathi
+- Unicode-aware BM25 tokenization
+- Devanagari-aware text handling
+- Language-matched responses
+
+### PDF and OCR Processing
+
+- Digital PDF text extraction with PyMuPDF
+- Scanned-page OCR fallback with Tesseract
+- English, Hindi, and Marathi OCR language support
+- Table detection and preservation as structured Markdown chunks
+- Page, file, chunk, OCR, and retrieval metadata
+
+### Hybrid Search and Reranking
+
+1. Dense retrieval using BGE-M3 embeddings
+2. Keyword retrieval using BM25
+3. Reciprocal Rank Fusion
+4. ONNX reranking with BGE-Reranker-v2-M3
+
+The ONNX reranker avoids a PyTorch runtime dependency and is intended for CPU-friendly local use.
+
+### Streamlit Experience
+
+- Retrieval mode and Ollama model selection
+- Light and dark themes
+- Starter prompts
+- Source inspection
+- Persistent conversations
+- Local account registration or OpenID Connect sign-in
+- Offline voice input through faster-whisper
 
 ---
 
-## Setup
+## Architecture
 
-### 1. Python dependencies
-Using the existing virtual environment (`d:\Mistrack\venv`):
-```powershell
-D:\Mistrack\venv\Scripts\pip.exe install -r d:\Mistrack\gov_schemes_rag\requirements.txt
+```mermaid
+flowchart LR
+    PDFs[Official Scheme PDFs] --> IN[ingest.py]
+    IN --> EX[Text or OCR Extraction]
+    EX --> CH[Table-aware Chunking]
+    CH --> EMB[BGE-M3 Embeddings]
+    EMB --> IDX[Local Vector and Metadata Index]
+
+    Q[English, Hindi, or Marathi Query] --> R{Retrieval Mode}
+    R --> D[Dense Search]
+    R --> B[BM25 Search]
+    R --> H[Hybrid RRF]
+    H --> RR[ONNX Reranker]
+    D --> RR
+    IDX --> R
+
+    RR --> C[Context Passages]
+    C --> L[Local Ollama Chat Model]
+    L --> A[Grounded Answer with Citations]
+    A --> UI[Streamlit Chat Interface]
+
+    MIC[Optional Microphone Input] --> W[Local Whisper STT]
+    W --> Q
 ```
 
-### 2. Tesseract OCR language packs
-Tesseract (`v5.4.0`) is expected on `PATH` or at `C:\Program Files\Tesseract-OCR\tesseract.exe`.
-Language files (`eng.traineddata`, `hin.traineddata`, `mar.traineddata`) are stored locally inside `tessdata/` so system folders do not need to be modified.
+### Technology Stack
 
-### 3. Ollama models
-Make sure Ollama is running (`ollama serve`), with `bge-m3` and a chat model installed:
+| Area | Technology |
+|---|---|
+| Web interface | Streamlit |
+| PDF extraction | PyMuPDF |
+| OCR | Tesseract OCR |
+| Dense embeddings | BGE-M3 through Ollama |
+| Keyword search | rank-bm25 |
+| Reranking | BGE-Reranker-v2-M3 with ONNX Runtime |
+| Response generation | Ollama-compatible local chat model |
+| Voice transcription | faster-whisper |
+| Authentication storage | SQLite, scrypt password hashing |
+| Evaluation | Python, JSON, CSV |
+
+---
+
+## Repository Structure
+
+```text
+.
+├── app.py                  # Streamlit interface
+├── auth_db.py              # Local users, sessions, and chat storage
+├── rag.py                  # Retrieval and answer-generation pipeline
+├── ingest.py               # PDF extraction, OCR, chunking, and indexing
+├── eval.py                 # Retrieval and response evaluation
+├── requirements.txt        # Python dependencies
+├── LICENSE
+├── data/
+│   ├── raw/                # Source government scheme PDFs
+│   └── index/              # Generated chunks and embeddings
+├── eval/
+│   └── questions.template.csv
+├── models/                 # Locally downloaded models
+├── tessdata/               # Tesseract language data
+└── .streamlit/
+    └── secrets.toml.example
+```
+
+---
+
+## Quick Start
+
+### 1. Prerequisites
+
+- Windows with PowerShell
+- Python 3.10 or newer
+- [Ollama](https://ollama.com/)
+- Tesseract OCR
+
+### 2. Clone the Repository
+
+```powershell
+git clone https://github.com/Rushikeshkhaire07/SarkarSahayak-An-Intelligent-Agent-for-Government-Scheme.git
+cd SarkarSahayak-An-Intelligent-Agent-for-Government-Scheme
+```
+
+### 3. Create a Virtual Environment
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+If PowerShell blocks activation, run:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+### 4. Install and Start Ollama
+
+Install Ollama and start it in a terminal:
+
+```powershell
+ollama serve
+```
+
+In another terminal, pull the required models:
+
 ```powershell
 ollama pull bge-m3
 ollama pull llama3.2:latest
 ```
-*(You can select any installed Ollama chat model in the Streamlit sidebar or via `--model`.)*
 
-### 4. Reranker model (`bge-reranker-v2-m3` INT8 ONNX)
-Stored in `models/bge-reranker-v2-m3-onnx/` (`config.json`, `tokenizer.json`, `onnx/model_int8.onnx`) from `onnx-community/bge-reranker-v2-m3-ONNX`. Using ONNX Runtime avoids requiring PyTorch on Python 3.14.
+You can select any installed Ollama chat model from the application sidebar.
+
+### 5. Configure Tesseract OCR
+
+Make sure `tesseract.exe` is available on `PATH`, or use the default Windows installation path:
+
+```text
+C:\Program Files\Tesseract-OCR\tesseract.exe
+```
+
+English, Hindi, and Marathi language data is included in `tessdata/`.
+
+### 6. Add Government Scheme PDFs
+
+Place PDF files in `data/raw/`, for example:
+
+```text
+data/raw/pm-kisan-guidelines.pdf
+data/raw/pm-jay-guidelines.pdf
+data/raw/ladki-bahin-maharashtra.pdf
+```
+
+### 7. Build the Index
+
+```powershell
+python ingest.py
+```
+
+Useful options:
+
+```powershell
+python ingest.py --ocr-dpi 300
+python ingest.py --no-ocr
+python ingest.py --force-ocr
+python ingest.py --no-embed
+python ingest.py --chunk-size 900 --overlap 150
+```
+
+### 8. Launch the Application
+
+```powershell
+streamlit run app.py
+```
+
+Open the URL printed by Streamlit, typically:
+
+```text
+http://localhost:8501
+```
 
 ---
 
-## Usage
+## Command-Line Usage
 
-### 1. Add PDFs and ingest
-Copy your government scheme PDFs into `data/raw/`, then run:
+Ask a single question:
+
 ```powershell
-cd d:\Mistrack\gov_schemes_rag
-D:\Mistrack\venv\Scripts\python.exe ingest.py
+python rag.py "Who is eligible for PM-KISAN?"
 ```
-Useful flags: `--ocr-dpi 300` (sharper scans), `--no-ocr`, `--force-ocr`, `--no-embed`, `--chunk-size 900`, `--overlap 150`.
 
-### 2. Ask questions from the command line
+Start an interactive session:
+
 ```powershell
-D:\Mistrack\venv\Scripts\python.exe rag.py "Your question here"
-D:\Mistrack\venv\Scripts\python.exe rag.py --mode hybrid_rerank   # interactive mode
+python rag.py --mode hybrid_rerank
 ```
-Modes: `dense`, `bm25`, `hybrid`, `hybrid_rerank` (default).
 
-### 3. Evaluate and compare pipelines
-Create `eval/questions.csv` using `eval/questions.template.csv`:
-```csv
-id,question,language,answerable,expected_file,expected_page,expected_keywords
-```
-Then run:
-```powershell
-# Fast retrieval-only comparison (baseline vs hybrid vs hybrid + reranker)
-D:\Mistrack\venv\Scripts\python.exe eval.py --mode compare --retrieval-only
+Available retrieval modes:
 
-# Full comparison including Ollama answers, citations, abstention, and language match
-D:\Mistrack\venv\Scripts\python.exe eval.py --mode compare
-```
-Reports are saved as JSON and CSV in `eval/results/`.
-
-### 4. Launch the Streamlit app
-```powershell
-cd d:\Mistrack\gov_schemes_rag
-D:\Mistrack\venv\Scripts\streamlit.exe run app.py
-```
+| Mode | Description |
+|---|---|
+| `dense` | BGE-M3 dense vector retrieval |
+| `bm25` | Devanagari-aware keyword retrieval |
+| `hybrid` | Dense and BM25 retrieval fused with RRF |
+| `hybrid_rerank` | Hybrid retrieval followed by ONNX reranking |
 
 ---
 
-## Verified Smoke Test Results (Synthetic Data Only)
+## Authentication
 
-Because `data/raw/` and `eval/questions.csv` have not yet been populated with real government scheme PDFs, all pipeline tests were run on **synthetic non-scheme library-notice test fixtures** stored in scratch space. **No real government scheme metrics exist yet** — run `eval.py --mode compare` after adding your PDFs and `eval/questions.csv` to record real numbers.
+The app supports:
 
-Synthetic 6-chunk retrieval comparison (`eval.py --mode compare --top-k 3 --candidate-k 6 --retrieval-only`):
+- Local account registration and sign-in
+- Persistent browser sessions
+- Google or Microsoft OpenID Connect sign-in
+- Local SQLite chat history
+- Light and dark themes
 
-| Mode | Hit@3 | MRR | Notes |
-|---|---:|---:|---|
-| `dense` (BGE-M3 + NumPy) | `1.000` | `0.917` | Table lookup ranked #2 |
-| `hybrid` (Dense + BM25 + RRF) | `1.000` | `0.833` | Table #2; cross-lingual HI→EN #2 |
-| `hybrid_rerank` (+ `bge-reranker-v2-m3` ONNX) | `1.000` | `1.000` | All 6 answerable questions #1; unanswerable scored `0.000` |
+> Guest access is not enabled.
+
+### Configure Google or Microsoft Sign-In
+
+The local sign-in flow works without external OIDC configuration. To enable Google or Microsoft sign-in:
+
+1. Install the Streamlit authentication extra:
+
+   ```powershell
+   pip install "streamlit[auth]"
+   ```
+
+2. Copy the example configuration:
+
+   ```powershell
+   Copy-Item .streamlit\secrets.toml.example .streamlit\secrets.toml
+   ```
+
+3. Add your provider's `client_id`, `client_secret`, `server_metadata_url`, `redirect_uri`, and a strong `cookie_secret`.
+4. Keep `.streamlit/secrets.toml` out of Git.
+
+An example configuration is available at [`.streamlit/secrets.toml.example`](.streamlit/secrets.toml.example).
+
+---
+
+## Evaluation
+
+Create an evaluation file from the template:
+
+```powershell
+Copy-Item eval\questions.template.csv eval\questions.csv
+```
+
+Run a retrieval-only comparison:
+
+```powershell
+python eval.py --mode compare --retrieval-only
+```
+
+Run the complete comparison, including Ollama answers, citations, abstention, and language matching:
+
+```powershell
+python eval.py --mode compare
+```
+
+Reports are written to `eval/results/` as JSON and CSV.
+
+### Synthetic Smoke Test
+
+An initial retrieval test used synthetic library-notice documents rather than real government scheme PDFs:
+
+| Mode | Hit@3 | MRR |
+|---|---:|---:|
+| Dense | `1.000` | `0.917` |
+| Hybrid | `1.000` | `0.833` |
+| Hybrid + reranking | `1.000` | `1.000` |
+
+These numbers are **not a real-world performance benchmark**. They should be replaced by evaluation results from the official PDFs and questions you intend to support.
+
+---
+
+## Privacy and Deployment
+
+SarkarSahayak is designed for local-first use:
+
+- PDFs and generated indexes are stored locally
+- Local accounts and chats are stored in SQLite
+- Ollama runs on the local machine
+- Whisper voice transcription can run locally
+- Secrets are excluded through `.gitignore`
+
+For a publicly hosted deployment, Ollama or a hosted OpenAI-compatible endpoint must be reachable from the Streamlit server. Keep API keys and authentication secrets in the hosting platform's secret manager, never in source code or the repository.
 
 ---
 
 ## Known Limitations
 
-- **`llama3.2:latest` (3B) on Hindi/Marathi:** During Phase 1 and Phase 3 smoke tests, `bge-m3` retrieved the right page for Hindi and Marathi questions, but `llama3.2:latest` wrongly replied with `"I don't know"` and occasionally omitted inline `[file, p. page]` citations in English. Using a stronger multilingual Ollama model should improve generation quality.
-- **OCR on Devanagari:** `tessdata_fast` handles English cleanly; on synthetic unshaped Devanagari scans, a few vowel marks (*matras*) had errors. For real scanned PDFs, try `--ocr-dpi 300` (or swap in `tessdata_best` `.traineddata` files in `tessdata/` if higher accuracy is needed).
-
+- Response quality depends on the PDF text and the selected Ollama chat model.
+- OCR accuracy varies for low-quality scanned Devanagari documents.
+- The application retrieves from the current local index; it does not browse the internet.
+- Local and remote models may have different citation and language behavior.
+- Government policy information may change after a PDF is ingested.
 
 ---
 
-## Authentication Setup (Required Sign-In)
+## Contributing
 
-SarkarSahayak requires authenticated sign-in via OpenID Connect (`st.login()` / `st.logout()` / `st.user`). Guest access is disabled.
+Contributions are welcome.
 
-### Enable Real Google / Microsoft Sign-In (`st.login`)
-1. Install Streamlit's auth extra:
-   ```powershell
-   D:\Mistrack\venv\Scripts\pip.exe install "streamlit[auth]"
-   ```
-2. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.
-3. Fill in your OIDC `client_id`, `client_secret`, `server_metadata_url`, `redirect_uri`, and a strong random `cookie_secret`.
-4. Never commit `.streamlit/secrets.toml`.
+1. Fork the repository.
+2. Create a focused feature branch.
+3. Make your changes and add or update evaluation cases where relevant.
+4. Run the smallest applicable smoke tests.
+5. Open a pull request describing the behavior change.
 
-### Admin vs. User Flow
-- **Admin (you):** Place official government scheme PDFs in `data/raw/` and run `ingest.py`.
-- **Authenticated users:** Sign in and ask questions or describe problems in English, Hindi, or Marathi (typed or spoken offline via Whisper).
+Please do not commit PDFs containing restricted or private information, authentication secrets, local databases, model weights, or generated evaluation results.
 
-### Hosting Note
-Ollama runs locally on your machine (`http://127.0.0.1:11434`). To share this publicly on the internet (e.g., Streamlit Community Cloud, Hugging Face Spaces, or a cloud VM), host Ollama on a reachable server or connect to a hosted OpenAI-compatible LLM endpoint.
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
