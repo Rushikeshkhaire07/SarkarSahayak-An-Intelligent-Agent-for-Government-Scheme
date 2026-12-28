@@ -29,10 +29,10 @@ PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_INDEX_DIR = PROJECT_DIR / "data" / "index"
 DEFAULT_WHISPER_DIR = PROJECT_DIR / "models" / "whisper"
 
-# Admin-tuned defaults (CPU-fast + strict honesty).
+# Admin-tuned defaults (CPU-fast + calibrated bge-m3 threshold).
 DEFAULT_SEARCH_MODE = "hybrid"
 DEFAULT_TOP_K = 2
-DEFAULT_MIN_DENSE_SCORE = 0.35
+DEFAULT_MIN_DENSE_SCORE = rag.DEFAULT_MIN_DENSE_SCORE
 DEFAULT_MIN_RERANK_SCORE = 0.25
 
 LANGUAGE_LABELS = {
@@ -44,6 +44,8 @@ LANGUAGE_LABELS = {
 STARTER_PROMPTS = {
     "PM-KISAN eligibility": "Who is eligible for PM-KISAN and what documents are needed?",
     "Ayushman Bharat (PM-JAY)": "What are the benefits and process for PM-JAY?",
+    "PM Surya Ghar (Solar)": "How does PM Surya Ghar Muft Bijli Yojana work and how do I apply?",
+    "PM SVANidhi (Street Vendors)": "I run a small street stall. How can PM SVANidhi help me?",
     "जन धन योजना (FAQ)": "प्रधानमंत्री जन धन योजना के मुख्य लाभ क्या हैं?",
     "लाडकी बहीण योजना": "लाडकी बहीण योजनेसाठी पात्रता अटी आणि आवश्यक कागदपत्रे कोणती आहेत?",
 }
@@ -716,30 +718,33 @@ def _render_assistant_message(msg: dict[str, Any], *, user_id: str) -> None:
     lang_code = msg.get("language", "en")
     lang_label = LANGUAGE_LABELS.get(lang_code, lang_code)
     abstained = bool(msg.get("abstained"))
+    is_quick = bool(msg.get("quick_reply"))
+    grounded = bool(msg.get("grounded_in_docs", not abstained)) and not is_quick
+    sources = msg.get("sources") or []
     dropped = msg.get("dropped_citations") or []
 
-    if abstained:
-        st.info(
-            msg["content"],
-            icon=":material/search_off:",
-            title="No confirmed answer found in official documents",
-        )
-        st.caption(
-            "I only answer from verified official scheme documents and will never guess. "
-            "Try asking with different words or about another scheme."
-        )
-    else:
-        st.markdown(msg["content"])
-        with st.container(horizontal=True, gap="xsmall"):
-            st.badge("Based on official documents", icon=":material/verified:", color="green")
-            st.badge(lang_label, icon=":material/translate:", color="gray")
-        if dropped:
-            st.caption(
-                "Note: An unverified reference was automatically removed so you only see confirmed sources."
-            )
+    st.markdown(msg["content"])
+    with st.container(horizontal=True, gap="xsmall"):
+        if is_quick:
+            st.badge("Instant reply", icon=":material/bolt:", color="green")
+        elif grounded and sources:
+            st.badge("Verified from official documents", icon=":material/verified:", color="green")
+        else:
+            st.badge("General guidance", icon=":material/assistant:", color="blue")
+        st.badge(lang_label, icon=":material/translate:", color="gray")
 
-    if not abstained:
-        _render_sources(msg.get("sources", []), msg_id=msg["id"], mode=msg.get("mode", DEFAULT_SEARCH_MODE))
+    if grounded and dropped:
+        st.caption(
+            "Note: An unverified reference was automatically removed so you only see confirmed sources."
+        )
+    elif not grounded and not is_quick:
+        st.caption(
+            "This reply is helpful general guidance — it wasn't directly matched in the uploaded scheme PDFs. "
+            "Always confirm final amounts or deadlines on official portals like myscheme.gov.in."
+        )
+
+    if grounded and sources:
+        _render_sources(sources, msg_id=msg["id"], mode=msg.get("mode", DEFAULT_SEARCH_MODE))
 
     fb_key = f"feedback_{msg['id']}"
     if fb_key not in st.session_state and msg.get("feedback") in (0, 1):
@@ -937,8 +942,8 @@ st.markdown(
     text_alignment="center",
 )
 st.caption(
-    "Type or speak your question or problem in English, हिंदी, or मराठी. "
-    "I give honest answers using only official government scheme documents.",
+    "Ask anything or describe your situation in English, हिंदी, or मराठी — typed or by voice. "
+    "I'll answer using official scheme documents when matched and guide you step by step.",
     text_alignment="center",
 )
 
@@ -1070,12 +1075,45 @@ if prompt and index_data is not None:
     with st.chat_message("assistant"):
         embed_model = index_data["meta"].get("embed_model", rag.DEFAULT_EMBED_MODEL)
         lang = rag.detect_language(prompt)
+        msg_id = uuid.uuid4().hex
+        num_pdfs = int(index_data["meta"].get("num_pdfs", 0))
+
+        # Instant path for greetings, thanks, goodbyes, and help prompts (0s latency, zero false PDF matches).
+        quick_text = rag.match_quick_reply(prompt, lang, num_docs=num_pdfs)
+        if quick_text is not None:
+            quick_msg = {
+                "id": msg_id,
+                "role": "assistant",
+                "content": quick_text,
+                "language": lang,
+                "mode": "quick",
+                "abstained": False,
+                "quick_reply": True,
+                "grounded_in_docs": False,
+                "citations": [],
+                "dropped_citations": [],
+                "sources": [],
+            }
+            messages.append(quick_msg)
+            try:
+                auth_db.save_chat_message(current_user_id, open_chat_id, quick_msg)
+            except Exception:
+                pass
+            st.rerun()
+
+        # Exclude the current prompt already appended at messages[-1]
+        prior_history = [
+            {"role": m["role"], "content": m["content"]}
+            for m in messages[:-1]
+            if m.get("role") in ("user", "assistant") and m.get("content") and not m.get("quick_reply")
+        ]
+        retrieval_query = rag.build_retrieval_query(prompt, prior_history)
         retrieved: list[dict[str, Any]] | None = None
 
         with st.spinner("Checking official scheme documents..."):
             try:
                 retrieved = cached_retrieve(
-                    prompt.strip(),
+                    retrieval_query.strip(),
                     fp,
                     str(index_dir),
                     DEFAULT_SEARCH_MODE,
@@ -1090,67 +1128,68 @@ if prompt and index_data is not None:
                 )
 
         if retrieved is not None:
-            msg_id = uuid.uuid4().hex
-            if not retrieved or rag.is_low_confidence(
+            has_relevant_docs = bool(retrieved) and not rag.is_low_confidence(
                 retrieved[0],
                 DEFAULT_SEARCH_MODE,
                 min_score=DEFAULT_MIN_DENSE_SCORE,
                 min_rerank_score=DEFAULT_MIN_RERANK_SCORE,
-            ):
-                idk_msg = {
+            )
+            doc_context = retrieved if has_relevant_docs else []
+            covered_schemes = index_data["meta"].get("pdf_files", [])
+            tone = rag.detect_tone(prompt)
+
+            system_prompt, user_prompt = rag.build_prompt(
+                prompt,
+                doc_context,
+                lang,
+                conversational=True,
+                has_relevant_docs=has_relevant_docs,
+                covered_schemes=covered_schemes,
+                tone=tone,
+            )
+            try:
+                # Devanagari uses more tokens per word than English, so prevent mid-word cutoff.
+                max_tokens = 280 if lang in ("mr", "hi") else rag.DEFAULT_NUM_PREDICT
+                stream = rag.generate_ollama_stream(
+                    system_prompt,
+                    user_prompt,
+                    model=llm_model,
+                    ollama_url=ollama_url,
+                    num_predict=max_tokens,
+                    temperature=0.25,
+                    conversation_history=prior_history,
+                )
+                raw_answer = str(st.write_stream(stream)).strip()
+                cleaned_answer, valid_citations, dropped_citations = rag.verify_citations(
+                    raw_answer,
+                    doc_context,
+                )
+                final_answer = (
+                    cleaned_answer.strip()
+                    if cleaned_answer.strip()
+                    else rag.IDK_MESSAGES.get(lang, rag.IDK_MESSAGES["en"])
+                )
+                assistant_msg = {
                     "id": msg_id,
                     "role": "assistant",
-                    "content": rag.IDK_MESSAGES.get(lang, rag.IDK_MESSAGES["en"]),
+                    "content": final_answer,
                     "language": lang,
                     "mode": DEFAULT_SEARCH_MODE,
-                    "abstained": True,
-                    "citations": [],
-                    "dropped_citations": [],
-                    "sources": [],
+                    "abstained": False,
+                    "quick_reply": False,
+                    "grounded_in_docs": has_relevant_docs,
+                    "citations": valid_citations,
+                    "dropped_citations": dropped_citations,
+                    "sources": doc_context,
                 }
-                messages.append(idk_msg)
+                messages.append(assistant_msg)
                 try:
-                    auth_db.save_chat_message(current_user_id, open_chat_id, idk_msg)
+                    auth_db.save_chat_message(current_user_id, open_chat_id, assistant_msg)
                 except Exception:
                     pass
                 st.rerun()
-            else:
-                system_prompt, user_prompt = rag.build_prompt(prompt, retrieved, lang)
-                try:
-                    # Devanagari uses more tokens per word than English, so prevent mid-word cutoff.
-                    max_tokens = 384 if lang in ("mr", "hi") else rag.DEFAULT_NUM_PREDICT
-                    stream = rag.generate_ollama_stream(
-                        system_prompt,
-                        user_prompt,
-                        model=llm_model,
-                        ollama_url=ollama_url,
-                        num_predict=max_tokens,
-                    )
-                    raw_answer = str(st.write_stream(stream)).strip()
-                    cleaned_answer, valid_citations, dropped_citations = rag.verify_citations(
-                        raw_answer,
-                        retrieved,
-                    )
-                    abstained = not cleaned_answer.strip() or rag.is_abstention(cleaned_answer, lang)
-                    assistant_msg = {
-                        "id": msg_id,
-                        "role": "assistant",
-                        "content": cleaned_answer if cleaned_answer.strip() else rag.IDK_MESSAGES.get(lang, rag.IDK_MESSAGES["en"]),
-                        "language": lang,
-                        "mode": DEFAULT_SEARCH_MODE,
-                        "abstained": abstained,
-                        "citations": valid_citations,
-                        "dropped_citations": dropped_citations,
-                        "sources": retrieved,
-                    }
-                    messages.append(assistant_msg)
-                    try:
-                        auth_db.save_chat_message(current_user_id, open_chat_id, assistant_msg)
-                    except Exception:
-                        pass
-                    st.rerun()
-                except Exception:
-                    st.error(
-                        "Sorry, I couldn't finish writing the answer right now. Please try again in a moment.",
-                        title="Unable to answer right now",
-                    )
+            except Exception:
+                st.error(
+                    "Sorry, I couldn't finish writing the answer right now. Please try again in a moment.",
+                    title="Unable to answer right now",
+                )

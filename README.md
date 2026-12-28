@@ -48,7 +48,6 @@ ollama pull llama3.2:latest
 
 ### 4. Reranker model (`bge-reranker-v2-m3` INT8 ONNX)
 Stored in `models/bge-reranker-v2-m3-onnx/` (`config.json`, `tokenizer.json`, `onnx/model_int8.onnx`) from `onnx-community/bge-reranker-v2-m3-ONNX`. Using ONNX Runtime avoids requiring PyTorch on Python 3.14.
-
 ---
 
 ## Usage
@@ -88,6 +87,19 @@ Reports are saved as JSON and CSV in `eval/results/`.
 cd d:\Mistrack\gov_schemes_rag
 D:\Mistrack\venv\Scripts\streamlit.exe run app.py
 ```
+---
+
+## Verified Smoke Test Results (Synthetic Data Only)
+
+Because `data/raw/` and `eval/questions.csv` have not yet been populated with real government scheme PDFs, all pipeline tests were run on **synthetic non-scheme library-notice test fixtures** stored in scratch space. **No real government scheme metrics exist yet** — run `eval.py --mode compare` after adding your PDFs and `eval/questions.csv` to record real numbers.
+
+Synthetic 6-chunk retrieval comparison (`eval.py --mode compare --top-k 3 --candidate-k 6 --retrieval-only`):
+
+| Mode | Hit@3 | MRR | Notes |
+|---|---:|---:|---|
+| `dense` (BGE-M3 + NumPy) | `1.000` | `0.917` | Table lookup ranked #2 |
+| `hybrid` (Dense + BM25 + RRF) | `1.000` | `0.833` | Table #2; cross-lingual HI→EN #2 |
+| `hybrid_rerank` (+ `bge-reranker-v2-m3` ONNX) | `1.000` | `1.000` | All 6 answerable questions #1; unanswerable scored `0.000` |
 
 ---
 
@@ -95,4 +107,11 @@ D:\Mistrack\venv\Scripts\streamlit.exe run app.py
 
 - **`llama3.2:latest` (3B) on Hindi/Marathi:** During Phase 1 and Phase 3 smoke tests, `bge-m3` retrieved the right page for Hindi and Marathi questions, but `llama3.2:latest` wrongly replied with `"I don't know"` and occasionally omitted inline `[file, p. page]` citations in English. Using a stronger multilingual Ollama model should improve generation quality.
 - **OCR on Devanagari:** `tessdata_fast` handles English cleanly; on synthetic unshaped Devanagari scans, a few vowel marks (*matras*) had errors. For real scanned PDFs, try `--ocr-dpi 300` (or swap in `tessdata_best` `.traineddata` files in `tessdata/` if higher accuracy is needed).
+---
 
+### Admin vs. User Flow
+- **Admin (you):** Place official government scheme PDFs in `data/raw/` and run `ingest.py`.
+- **Authenticated users:** Sign in and ask questions or describe problems in English, Hindi, or Marathi (typed or spoken offline via Whisper).
+
+### Hosting Note
+Ollama runs locally on your machine (`http://127.0.0.1:11434`). To share this publicly on the internet (e.g., Streamlit Community Cloud, Hugging Face Spaces, or a cloud VM), host Ollama on a reachable server or connect to a hosted OpenAI-compatible LLM endpoint.

@@ -35,10 +35,12 @@ DEFAULT_RERANKER_DIR = PROJECT_DIR / "models" / "bge-reranker-v2-m3-onnx"
 DEFAULT_RERANKER_FILE = "onnx/model_int8.onnx"
 DEFAULT_MODE = "hybrid"
 DEFAULT_CANDIDATE_K = 6
-DEFAULT_NUM_CTX = 1024
-DEFAULT_NUM_PREDICT = 160
-DEFAULT_MAX_CHUNK_CHARS = 650
+DEFAULT_NUM_CTX = 1280
+DEFAULT_NUM_PREDICT = 190
+DEFAULT_MAX_CHUNK_CHARS = 550
+DEFAULT_MIN_DENSE_SCORE = 0.56
 DEFAULT_KEEP_ALIVE = "30m"
+DEFAULT_REPEAT_PENALTY = 1.15
 VALID_MODES = ("dense", "bm25", "hybrid", "hybrid_rerank")
 
 _OLLAMA_SESSION = requests.Session()
@@ -106,6 +108,174 @@ _HINDI_WORDS = {
 # Preserve ASCII words/numbers and complete Devanagari words (including matras/combining marks), excluding danda punctuation (। ॥).
 _BM25_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u0900-\u0963\u0966-\u097f]+")
 
+# Common English/Hindi/Marathi stopwords so generic words don't inflate BM25 scores.
+_BM25_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "am", "be", "been", "to", "of", "in",
+    "on", "at", "by", "for", "with", "from", "as", "and", "or", "but", "not", "no", "hi",
+    "hey", "hello", "i", "me", "my", "we", "our", "you", "your", "he", "she", "it", "they",
+    "this", "that", "these", "those", "what", "which", "who", "whom", "where", "when",
+    "why", "how", "can", "could", "would", "should", "will", "do", "does", "did", "have",
+    "has", "had", "please", "tell", "give", "get", "buy", "want", "need", "about", "any",
+    "कुछ", "क्या", "कैसे", "कहाँ", "कब", "क्यों", "कौन", "है", "हैं", "था", "थे", "का",
+    "की", "के", "को", "में", "पर", "से", "और", "या", "यह", "वह", "मैं", "मेरा", "मेरी",
+    "आप", "मुझे", "एक", "भी", "ही", "तो", "लिए", "बताएं", "बताइए",
+    "आहे", "आहेत", "नाही", "काय", "कसे", "कसा", "कशी", "कोण", "कोठे", "आणि", "वा",
+    "हे", "ते", "हा", "ती", "मी", "माझा", "माझी", "माझे", "मला", "तुम्ही", "साठी", "एक",
+    "मध्ये", "वर", "पण", "सांगा",
+}
+
+_GREETING_RE = re.compile(
+    r"^(hi+|hey+|hello+|hlo+|yo+|namaste|namaskar|pranam|good\s*(morning|afternoon|evening|night)|"
+    r"नमस्ते|नमस्कार|प्रणाम|हॅलो|हेलो|राम\s*राम|सुप्रभात)[\s!.,?।]*$",
+    flags=re.IGNORECASE,
+)
+_THANKS_RE = re.compile(
+    r"^(thanks|thank\s*you|thx|ty|dhanyawad|dhanyavad|shukriya|धन्यवाद|आभार|शुक्रिया|थँक्स)[\s!.,?।]*$",
+    flags=re.IGNORECASE,
+)
+_BYE_RE = re.compile(
+    r"^(bye|goodbye|see\s*you|take\s*care|alvida|अलविदा|बाय|निरोप)[\s!.,?।]*$",
+    flags=re.IGNORECASE,
+)
+_HELP_RE = re.compile(
+    r"^(help|who\s+are\s+you|what\s+can\s+you\s+do|तुम\s*कौन\s*हो|तुम्ही\s*कोण\s*आहात|मदत|मदद)[\s!.,?।]*$",
+    flags=re.IGNORECASE,
+)
+_DISTRESS_WORDS = {
+    "sick", "ill", "hospital", "emergency", "died", "death", "widow", "orphan",
+    "lost", "loss", "damage", "damaged", "flood", "rain", "storm", "fire", "drought",
+    "poor", "debt", "loan", "broke", "money", "afford", "hungry", "starving",
+    "struggle", "struggling", "problem", "issue", "trouble", "worried", "worry",
+    "stress", "stressed", "rejected", "denied", "stuck", "failed", "help", "urgent",
+    "unemployed", "jobless", "accident", "disabled", "injury", "injured", "crisis",
+    "बीमार", "बीमारी", "अस्पताल", "नुकसान", "बाढ़", "सूखा", "कर्ज", "गरीब", "समस्या",
+    "परेशान", "मदद", "संकट", "दुर्घटना", "बेरोजगार", "आपातकाल",
+    "आजारी", "रुग्णालय", "नुकसान", "पूर", "दुष्काळ", "कर्ज", "गरीब", "समस्या",
+    "त्रास", "काळजी", "मदत", "अडचण", "बेरोजगार", "अपघात", "अपंग", "विधवा",
+}
+
+
+def detect_tone(text: str) -> str:
+    """Return 'distress' when the user shares hardship/worry, otherwise 'info'."""
+    low = (text or "").lower()
+    # Keep normal informational phrasing like "what are benefits of loan scheme" polite & direct.
+    if re.search(r"\b(what\s+(is|are)|list|benefits?\s+of|eligib\w+|documents?\s+(needed|required)|how\s+to\s+apply)\b", low):
+        if not any(w in low for w in ("sick", "hospital", "died", "flood", "damage", "lost", "urgent", "emergency", "struggl", "afford", "rejected")):
+            return "info"
+    tokens = set(tokenize_for_bm25(text, remove_stopwords=False))
+    if tokens & _DISTRESS_WORDS:
+        return "distress"
+    return "info"
+
+
+def match_quick_reply(
+    text: str,
+    lang: str | None = None,
+    *,
+    num_docs: int = 0,
+) -> str | None:
+    """Return an instant warm reply for greetings, thanks, goodbyes, and help prompts."""
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) > 60:
+        return None
+    lang_code = lang or detect_language(cleaned)
+
+    if _GREETING_RE.match(cleaned):
+        if lang_code == "mr":
+            return (
+                "नमस्कार! **सरकारसहायक** मध्ये आपले स्वागत आहे.\n\n"
+                "मी तुम्हाला सरकारी योजनांची पात्रता, लाभ, आवश्यक कागदपत्रे आणि अर्जाची माहिती सोप्या भाषेत देतो. "
+                "सध्या उपलब्ध असलेल्या प्रमुख योजना:\n"
+                "- **PM-KISAN** (शेतकरी), **PM-JAY** (आरोग्य), **PM सूर्य घर** (सोलर)\n"
+                "- **PM स्वनिधी** (विक्रेते), **PMJJBY** (विमा), **जन धन** आणि **लाडकी बहीण**\n\n"
+                "आज तुम्हाला कोणत्या योजनेबद्दल किंवा समस्येबद्दल माहिती हवी आहे?"
+            )
+        if lang_code == "hi":
+            return (
+                "नमस्ते! **सरकारसहायक** में आपका स्वागत है।\n\n"
+                "मैं आपको सरकारी योजनाओं की पात्रता, लाभ, ज़रूरी दस्तावेज़ और आवेदन प्रक्रिया सरल भाषा में समझाता हूँ। "
+                "अभी उपलब्ध प्रमुख योजनाएँ:\n"
+                "- **PM-KISAN** (किसान), **PM-JAY** (स्वास्थ्य), **PM सूर्य घर** (सोलर)\n"
+                "- **PM स्वनिधी** (स्ट्रीट वेंडर), **PMJJBY** (बीमा), **जन-धन** और **लाडकी बहीण**\n\n"
+                "आज मैं आपकी किस योजना या समस्या में मदद करूँ?"
+            )
+        docs_note = f" (currently covering **{num_docs}** official scheme PDFs)" if num_docs else ""
+        return (
+            f"Hello! Welcome to **SarkarSahayak**{docs_note}.\n\n"
+            "I can help you understand government scheme eligibility, benefits, required documents, and next steps "
+            "in **English, हिंदी, or मराठी**. Popular topics right now:\n"
+            "- **PM-KISAN** (farmers) · **PM-JAY** (health cover)\n"
+            "- **PM Surya Ghar** (rooftop solar) · **PM SVANidhi** (street vendor loans)\n"
+            "- **PMJDY** (Jan-Dhan) · **PMJJBY** (life insurance) · **Ladki Bahin** (Marathi)\n\n"
+            "Tell me about your situation or ask any scheme question to get started!"
+        )
+
+    if _THANKS_RE.match(cleaned):
+        if lang_code == "mr":
+            return "आपले मनःपूर्वक स्वागत आहे! आणखी कोणतीही मदत लागल्यास निःसंकोच विचारा."
+        if lang_code == "hi":
+            return "आपका स्वागत है! अगर आपको कोई और जानकारी या मदद चाहिए, तो बेझिझक पूछें।"
+        return "You're very welcome! I'm always here if you have more questions or need help with another scheme."
+
+    if _BYE_RE.match(cleaned):
+        if lang_code == "mr":
+            return "काळजी घ्या! कधीही पुन्हा सरकारी योजनांबद्दल माहिती हवी असल्यास मी इथेच आहे. नमस्कार!"
+        if lang_code == "hi":
+            return "अपना ध्यान रखें! कभी भी सरकारी योजनाओं से जुड़ी मदद चाहिए हो, तो फिर पूछें। नमस्ते!"
+        return "Take care! Feel free to come back anytime you need help with government schemes."
+
+    if _HELP_RE.match(cleaned):
+        if lang_code == "mr":
+            return (
+                "मी **सरकारसहायक** आहे — सरकारी योजनांसाठी तुमचा मार्गदर्शक.\n"
+                "- तुमची परिस्थिती किंवा प्रश्न टाईप करा किंवा माईकने बोला.\n"
+                "- अधिकृत PDF मधील माहिती मी थेट संदर्भासह देतो आणि पुढची पावले सांगतो.\n\n"
+                "तुम्ही कोणती योजना शोधत आहात किंवा तुमची काय अडचण आहे?"
+            )
+        if lang_code == "hi":
+            return (
+                "मैं **सरकारसहायक** हूँ — सरकारी योजनाओं के लिए आपका सहायक।\n"
+                "- अपना सवाल या समस्या लिखें या माइक से बोलें।\n"
+                "- आधिकारिक PDF से मिलने वाली जानकारी मैं स्रोत सहित देता हूँ और अगले कदम बताता हूँ।\n\n"
+                "बताइए, आप किस योजना या मदद के बारे में जानना चाहते हैं?"
+            )
+        return (
+            "I'm **SarkarSahayak**, your government scheme assistant.\n"
+            "- Type or tap the **mic** to describe your situation or ask a question in English, हिंदी, or मराठी.\n"
+            "- When an official PDF matches, I share verified facts with exact document & page references.\n"
+            "- For anything else, I give clear general guidance and point you to the right official portal or office.\n\n"
+            "What can I help you with today?"
+        )
+
+    return None
+
+
+def build_retrieval_query(
+    prompt: str,
+    prior_history: list[dict[str, str]] | None = None,
+    *,
+    short_word_limit: int = 6,
+) -> str:
+    """Enrich short follow-up questions with the previous user message for better retrieval."""
+    cleaned = (prompt or "").strip()
+    if not prior_history or not cleaned:
+        return cleaned
+    words = cleaned.split()
+    if len(words) > short_word_limit:
+        return cleaned
+    # Look back for the most recent substantive user message (skip greetings).
+    for item in reversed(prior_history):
+        if item.get("role") != "user":
+            continue
+        prev = (item.get("content") or "").strip()
+        if not prev or match_quick_reply(prev) is not None:
+            continue
+        if prev.lower() == cleaned.lower():
+            continue
+        combined = f"{prev} {cleaned}"
+        return combined[:240]
+    return cleaned
+
 
 def detect_language(text: str) -> str:
     """Detect whether a question is in English ('en'), Hindi ('hi'), or Marathi ('mr')."""
@@ -128,10 +298,14 @@ def detect_language(text: str) -> str:
     return "mr" if mr_score > hi_score else "hi"
 
 
-def tokenize_for_bm25(text: str) -> list[str]:
+def tokenize_for_bm25(text: str, *, remove_stopwords: bool = True) -> list[str]:
     """Unicode-aware tokenizer keeping English words/numbers and full Devanagari words intact."""
     normalized = unicodedata.normalize("NFC", text or "").lower()
-    return _BM25_TOKEN_RE.findall(normalized)
+    tokens = _BM25_TOKEN_RE.findall(normalized)
+    if not remove_stopwords:
+        return tokens
+    filtered = [t for t in tokens if t not in _BM25_STOPWORDS and len(t) > 1]
+    return filtered if filtered else tokens
 
 
 def build_bm25_index(chunks: list[dict[str, Any]]) -> Any:
@@ -483,16 +657,44 @@ def verify_citations(
     return cleaned, valid, dropped
 
 
+def build_chat_messages(
+    system_prompt: str,
+    user_prompt: str,
+    conversation_history: list[dict[str, str]] | None = None,
+    *,
+    max_history_messages: int = 2,
+    max_history_chars: int = 180,
+) -> list[dict[str, str]]:
+    """Build Ollama /api/chat messages array including trimmed recent conversation turns."""
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    if conversation_history:
+        for item in conversation_history[-max_history_messages:]:
+            role = item.get("role")
+            content = (item.get("content") or "").strip()
+            if role not in ("user", "assistant") or not content:
+                continue
+            if len(content) > max_history_chars:
+                content = content[:max_history_chars].rstrip() + "..."
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": user_prompt})
+    return messages
+
+
 def build_prompt(
     question: str,
     retrieved: list[dict[str, Any]],
     lang: str,
     *,
     max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS,
+    conversational: bool = False,
+    has_relevant_docs: bool = True,
+    covered_schemes: list[str] | None = None,
+    tone: str | None = None,
 ) -> tuple[str, str]:
-    """Construct concise, strict honesty & grounding prompts optimized for fast CPU inference."""
+    """Construct prompts for either strict evaluation RAG or natural, tone-aware chat mode."""
     lang_name = LANGUAGE_NAMES.get(lang, "English")
     idk_phrase = IDK_MESSAGES.get(lang, IDK_MESSAGES["en"])
+    active_tone = tone or detect_tone(question)
 
     context_blocks = []
     for item in retrieved:
@@ -502,6 +704,67 @@ def build_prompt(
         context_blocks.append(f"[{item['file']}, p. {item['page']}] {text}")
     context_text = "\n\n".join(context_blocks)
 
+    if conversational:
+        if lang == "mr":
+            lang_instruction = (
+                "Reply ONLY in warm, natural, conversational Marathi (Devanagari script). "
+                "Do NOT mix Hindi words."
+            )
+        elif lang == "hi":
+            lang_instruction = (
+                "Reply ONLY in warm, natural, conversational Hindi (Devanagari script). "
+                "Do NOT mix Marathi words."
+            )
+        else:
+            lang_instruction = (
+                f"Reply strictly in clear, warm, natural {lang_name} that any citizen can easily follow."
+            )
+
+        tone_rule = (
+            "1. The user may be facing hardship: open with 1 sincere, caring sentence of empathy before giving clear help. Never sound robotic."
+            if active_tone == "distress"
+            else "1. Open directly and warmly with the actual answer (do NOT apologize or say 'sorry you are facing challenges' for a normal question)."
+        )
+
+        schemes_hint = ""
+        if covered_schemes:
+            schemes_hint = "Official PDFs available here: " + ", ".join(covered_schemes[:12]) + ".\n"
+
+        if has_relevant_docs and context_text:
+            system_prompt = (
+                "You are SarkarSahayak, a helpful, trustworthy Indian government scheme guide.\n"
+                "RULES:\n"
+                f"{tone_rule}\n"
+                "2. Keep your reply concise, practical, and easy to read (about 80-120 words, short bullets).\n"
+                "3. Rely strictly on facts in the Official Excerpts for scheme rules, amounts, and documents. Cite the exact header [file, p. page]. Never invent numbers, dates, or citations.\n"
+                "4. If a specific detail the user asked is missing from the Excerpts, state that clearly and suggest checking the official portal or nearest office.\n"
+                "5. End with 1 brief, relevant follow-up question.\n"
+                f"6. {lang_instruction}"
+            )
+            user_prompt = (
+                f"Official Excerpts:\n{context_text}\n\n"
+                f"User question: {question}\n"
+                f"Answer clearly in {lang_name} using the Excerpts, cite [file, p. page], and give helpful next steps:"
+            )
+        else:
+            system_prompt = (
+                "You are SarkarSahayak, a helpful, trustworthy Indian government scheme assistant.\n"
+                f"{schemes_hint}"
+                "RULES:\n"
+                f"{tone_rule}\n"
+                "2. Answer the user's actual question directly and practically (about 70-110 words).\n"
+                "3. Never fabricate [file, p. page] citations, exact Rupee amounts, interest rates, or official deadlines.\n"
+                "4. Briefly note that this is general guidance (not matched to our uploaded PDFs) and point to myscheme.gov.in or a local CSC/bank/office.\n"
+                "5. End with 1 brief follow-up question (do not repeat previous replies).\n"
+                f"6. {lang_instruction}"
+            )
+            user_prompt = (
+                f"User question: {question}\n"
+                f"Give clear, practical guidance in {lang_name} with next steps:"
+            )
+        return system_prompt, user_prompt
+
+    # Strict mode for CLI / eval.py reproducibility
     lang_instruction = f"Reply strictly in {lang_name}. Be brief, clear, and use short bullet points."
     if lang == "mr":
         lang_instruction = (
@@ -536,7 +799,7 @@ def is_low_confidence(
     top: dict[str, Any],
     mode: str,
     *,
-    min_score: float = 0.35,
+    min_score: float = DEFAULT_MIN_DENSE_SCORE,
     min_rerank_score: float = 0.25,
 ) -> bool:
     """Return True if the top retrieved chunk falls below the mode's confidence threshold."""
@@ -545,7 +808,14 @@ def is_low_confidence(
     if mode == "dense":
         return top["score"] < min_score
     if mode == "hybrid":
-        return top.get("dense_score", 0.0) < min_score and top.get("bm25_score", 0.0) <= 0.0
+        dense = float(top.get("dense_score", 0.0))
+        bm25 = float(top.get("bm25_score", 0.0))
+        # Calibrated for bge-m3: generic noise scores ~0.40-0.51; real matches score >=0.56 or combine strong BM25.
+        if dense >= min_score:
+            return False
+        if bm25 >= 6.0 and dense >= 0.48:
+            return False
+        return True
     if mode == "bm25":
         return top["score"] <= 0.0
     return False
@@ -571,6 +841,8 @@ def generate_ollama_stream(
     num_ctx: int = DEFAULT_NUM_CTX,
     num_predict: int = DEFAULT_NUM_PREDICT,
     keep_alive: str = DEFAULT_KEEP_ALIVE,
+    temperature: float = 0.0,
+    conversation_history: list[dict[str, str]] | None = None,
 ) -> Iterator[str]:
     """Stream tokens from Ollama /api/chat for lower perceived latency."""
     url = f"{ollama_url.rstrip('/')}/api/chat"
@@ -579,14 +851,16 @@ def generate_ollama_stream(
         "stream": True,
         "keep_alive": keep_alive,
         "options": {
-            "temperature": 0.0,
+            "temperature": temperature,
             "num_ctx": num_ctx,
             "num_predict": num_predict,
+            "repeat_penalty": DEFAULT_REPEAT_PENALTY,
         },
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": build_chat_messages(
+            system_prompt,
+            user_prompt,
+            conversation_history=conversation_history,
+        ),
     }
     try:
         resp = _OLLAMA_SESSION.post(url, json=payload, stream=True, timeout=timeout)
@@ -622,8 +896,9 @@ def warm_models(
     llm_model: str = DEFAULT_LLM_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
     keep_alive: str = DEFAULT_KEEP_ALIVE,
+    num_ctx: int = DEFAULT_NUM_CTX,
 ) -> None:
-    """Keep Ollama embedding and chat models loaded in memory so first queries are fast."""
+    """Keep Ollama embedding and chat models loaded with matching num_ctx so first queries are fast."""
     base = ollama_url.rstrip("/")
     try:
         _OLLAMA_SESSION.post(
@@ -640,6 +915,7 @@ def warm_models(
                 "model": llm_model,
                 "stream": False,
                 "keep_alive": keep_alive,
+                "options": {"num_ctx": num_ctx},
                 "messages": [],
             },
             timeout=30,
@@ -657,22 +933,26 @@ def generate_ollama(
     num_ctx: int = DEFAULT_NUM_CTX,
     num_predict: int = DEFAULT_NUM_PREDICT,
     keep_alive: str = DEFAULT_KEEP_ALIVE,
+    temperature: float = 0.0,
+    conversation_history: list[dict[str, str]] | None = None,
 ) -> str:
-    """Call Ollama /api/chat with temperature=0 for grounded, reproducible answers."""
+    """Call Ollama /api/chat for grounded or conversational answers."""
     url = f"{ollama_url.rstrip('/')}/api/chat"
     payload = {
         "model": model,
         "stream": False,
         "keep_alive": keep_alive,
         "options": {
-            "temperature": 0.0,
+            "temperature": temperature,
             "num_ctx": num_ctx,
             "num_predict": num_predict,
+            "repeat_penalty": DEFAULT_REPEAT_PENALTY,
         },
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": build_chat_messages(
+            system_prompt,
+            user_prompt,
+            conversation_history=conversation_history,
+        ),
     }
     try:
         resp = _OLLAMA_SESSION.post(url, json=payload, timeout=timeout)
