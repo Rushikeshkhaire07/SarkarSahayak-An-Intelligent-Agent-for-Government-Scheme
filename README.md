@@ -22,7 +22,7 @@ A local-first RAG assistant that answers questions about government schemes in *
 ## System Architechure 
 
 
-<img src="docs/architecture.jpg" alt="SarkarSahayak Architecture" width="800" />
+<img width="1344" height="756" alt="image" src="https://github.com/user-attachments/assets/0b76029a-2db3-4089-9ffb-29e955d783ad" />
 
 
 
