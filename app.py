@@ -8,8 +8,10 @@ backed strictly by official government scheme documents.
 
 from __future__ import annotations
 
+import html
 import importlib.util
 import io
+import os
 from pathlib import Path
 import threading
 from typing import Any
@@ -39,6 +41,13 @@ LANGUAGE_LABELS = {
     "en": "English",
     "hi": "हिंदी",
     "mr": "मराठी",
+}
+
+LANG_PREF_LABELS = {
+    "auto": "Auto-detect",
+    "en": "English",
+    "hi": "हिंदी (Hindi)",
+    "mr": "मराठी (Marathi)",
 }
 
 STARTER_PROMPTS = {
@@ -287,6 +296,65 @@ def _apply_theme_mode(mode: str) -> None:
             padding-bottom: 0.25rem !important;
             z-index: 2 !important;
         }}
+        .st-key-profile_avatar_lg {{
+            display: flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+        }}
+        .profile-avatar-circle {{
+            width: 42px;
+            height: 42px;
+            border-radius: 50%;
+            background-color: {palette['primary']};
+            color: #FFFFFF;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 0.95rem;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+            box-shadow: 0 2px 5px rgba(0, 0, 0, 0.16);
+            flex-shrink: 0;
+        }}
+        .profile-avatar-circle-sm {{
+            width: 38px;
+            height: 38px;
+            border-radius: 50%;
+            background-color: {palette['primary']};
+            color: #FFFFFF;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 0.9rem;
+            font-weight: 700;
+            flex-shrink: 0;
+        }}
+        .sidebar-login-footer {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.4rem;
+            border-top: 1px solid {palette['border']};
+            margin-top: 0.5rem;
+            padding-top: 0.5rem;
+            font-size: 0.78rem;
+            color: {palette['muted']};
+        }}
+        .login-status-pill {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            font-weight: 600;
+            color: {palette['text']};
+        }}
+        .login-status-dot {{
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background-color: #16A34A;
+            display: inline-block;
+            flex-shrink: 0;
+        }}
         .stApp h1, .stApp h2, .stApp h3, .stApp h4,
         .stApp p, .stApp label, .stApp span, .stApp li,
         [data-testid="stSidebar"] p,
@@ -372,6 +440,59 @@ def _apply_theme_mode(mode: str) -> None:
         }}
         [data-testid="stChatMessageAvatarUser"] {{
             background-color: {palette['sec_bg']} !important;
+        }}
+        /* Two-sided chat layout: sent messages on right, replies on left */
+        .user-msg-row {{
+            display: flex;
+            justify-content: flex-end;
+            width: 100%;
+            margin: 0.25rem 0 0.55rem 0;
+            box-sizing: border-box;
+        }}
+        .user-msg-bubble {{
+            background-color: {palette['primary']};
+            color: #FFFFFF;
+            border-radius: 16px 16px 4px 16px;
+            padding: 0.65rem 1rem;
+            max-width: min(78%, 560px);
+            width: auto;
+            height: auto;
+            box-sizing: border-box;
+            white-space: pre-wrap;
+            overflow-wrap: break-word;
+            word-break: break-word;
+            line-height: 1.5;
+            font-size: 0.96rem;
+            font-family: 'Instrument Sans', 'Noto Sans Devanagari', 'Nirmala UI', sans-serif;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+        }}
+        .user-msg-voice {{
+            font-size: 0.76rem;
+            opacity: 0.9;
+            margin-bottom: 0.25rem;
+            display: flex;
+            align-items: center;
+            gap: 0.3rem;
+        }}
+        [class*="st-key-assistant_row_"] {{
+            display: flex !important;
+            flex-direction: column !important;
+            align-items: flex-start !important;
+            width: 100% !important;
+            margin: 0.25rem 0 0.65rem 0 !important;
+            box-sizing: border-box !important;
+        }}
+        [class*="st-key-assistant_bubble_"] {{
+            background-color: {palette['sec_bg']} !important;
+            border: 1px solid {palette['border']} !important;
+            border-radius: 4px 16px 16px 16px !important;
+            padding: 0.75rem 1rem !important;
+            max-width: min(92%, 720px) !important;
+            width: 100% !important;
+            box-sizing: border-box !important;
+            overflow-wrap: break-word !important;
+            margin-right: auto !important;
+            margin-left: 0 !important;
         }}
         </style>
         """
@@ -651,6 +772,98 @@ def _match_strength(src: dict[str, Any], mode: str) -> tuple[float, str]:
     return val, "Partial match"
 
 
+@st.dialog("Settings", width="small")
+def show_settings_dialog(user: dict[str, Any]) -> None:
+    """Edit profile details, preferred theme, and account preferences."""
+    uid = str(user.get("id") or "")
+    current_name = str(user.get("name") or "User").strip()
+    current_loc = str(user.get("location") or "").strip()
+    current_theme = st.session_state.get("theme_mode", user.get("theme_mode", "dark"))
+    is_local = user.get("provider") == "local"
+
+    with st.form("settings_dialog_form", border=False):
+        if is_local:
+            new_name = st.text_input("Display name", value=current_name, key="dlg_set_name")
+            new_loc = st.text_input(
+                "State / District (optional)",
+                value=current_loc,
+                placeholder="e.g., Pune, Maharashtra",
+                key="dlg_set_loc",
+            )
+        else:
+            new_name = current_name
+            new_loc = current_loc
+            st.caption(f"Account: **{current_name}** ({user.get('email', '')})")
+
+        new_theme = st.segmented_control(
+            "Appearance",
+            options=["light", "dark"],
+            format_func=lambda m: "Light" if m == "light" else "Dark",
+            default=current_theme if current_theme in ("light", "dark") else "dark",
+            key="dlg_set_theme",
+        )
+        if new_theme is None:
+            new_theme = current_theme
+
+        if st.form_submit_button("Save settings", type="primary", width="stretch"):
+            st.session_state.theme_mode = new_theme
+            if is_local:
+                updated = auth_db.update_user_profile(
+                    uid,
+                    name=new_name,
+                    location=new_loc,
+                    theme_mode=new_theme,
+                )
+                if updated is not None:
+                    st.session_state.auth_user = {**user, **updated}
+            else:
+                st.session_state.auth_user = {**user, "theme_mode": new_theme}
+            st.success("Settings saved.")
+            st.rerun()
+
+
+@st.dialog("Help & guide", width="medium")
+def show_help_dialog(pdf_files: list[str]) -> None:
+    """Show quick citizen help, badge meanings, and official portals."""
+    st.markdown(
+        "**How to use SarkarSahayak**\n"
+        "- Type your question or tap the **microphone** icon in the chat box to speak in English, हिंदी, or मराठी.\n"
+        "- You can describe your situation naturally (e.g., *\"I am a farmer looking for support\"*) and ask follow-up questions.\n"
+        "- Voice audio is transcribed **offline on your device**."
+    )
+    st.markdown(
+        "**Understanding reply badges**\n"
+        "- **Verified from official documents:** Facts matched directly to the indexed PDFs — tap *View official sources* to read the exact page.\n"
+        "- **General guidance:** Helpful direction when no PDF matches strongly. Always confirm exact amounts or deadlines on official portals.\n"
+        "- **Instant reply:** Quick welcome/help responses."
+    )
+    st.markdown(
+        "**Helpful official portals**\n"
+        "- All schemes finder: https://www.myscheme.gov.in\n"
+        "- PM-KISAN: https://pmkisan.gov.in · PM-JAY: https://pmjay.gov.in\n"
+        "- PM Surya Ghar: https://pmsuryaghar.gov.in · PM Ujjwala: https://www.pmuy.gov.in\n"
+        "- Maharashtra GR portal: https://gr.maharashtra.gov.in"
+    )
+    if pdf_files:
+        with st.expander(f"Indexed official PDFs ({len(pdf_files)})", expanded=False):
+            for fname in pdf_files:
+                st.caption(f"• {fname}")
+
+
+def _on_preferred_lang_change(user_id: str) -> None:
+    new_lang = st.session_state.get("profile_lang_pref", "auto")
+    if new_lang not in LANG_PREF_LABELS:
+        new_lang = "auto"
+    user = st.session_state.get("auth_user")
+    if isinstance(user, dict):
+        user["preferred_lang"] = new_lang
+        if user.get("provider") == "local":
+            try:
+                auth_db.update_user_profile(user_id, preferred_lang=new_lang)
+            except Exception:
+                pass
+
+
 @st.dialog("Official document excerpt", width="medium", position="right")
 def show_source_drawer(src: dict[str, Any], mode: str) -> None:
     pct, label = _match_strength(src, mode)
@@ -737,11 +950,6 @@ def _render_assistant_message(msg: dict[str, Any], *, user_id: str) -> None:
         st.caption(
             "Note: An unverified reference was automatically removed so you only see confirmed sources."
         )
-    elif not grounded and not is_quick:
-        st.caption(
-            "This reply is helpful general guidance — it wasn't directly matched in the uploaded scheme PDFs. "
-            "Always confirm final amounts or deadlines on official portals like myscheme.gov.in."
-        )
 
     if grounded and sources:
         _render_sources(sources, msg_id=msg["id"], mode=msg.get("mode", DEFAULT_SEARCH_MODE))
@@ -812,9 +1020,40 @@ current_user_id = str(current_user["id"])
 chats, open_chat_id = _init_chat_state(current_user_id)
 messages = chats[open_chat_id]
 
+def _read_secret_or_env(key: str) -> str:
+    """Read a non-placeholder secret from `.streamlit/secrets.toml` or environment."""
+    val = ""
+    try:
+        raw = st.secrets.get(key)
+        if isinstance(raw, str):
+            val = raw.strip()
+    except Exception:
+        pass
+    if not val:
+        val = os.environ.get(key, "").strip()
+    if not val or val.upper().startswith(("REPLACE_", "YOUR_", "PASTE_")):
+        return ""
+    return val
+
+
+def _resolve_llm_backend() -> tuple[str, str, str]:
+    """Select Gemini API, Anthropic API, or local Ollama fallback."""
+    gemini_key = _read_secret_or_env("GEMINI_API_KEY")
+    if gemini_key:
+        model = _read_secret_or_env("GEMINI_MODEL") or rag.DEFAULT_GEMINI_MODEL
+        return "gemini", gemini_key, model
+
+    anthropic_key = _read_secret_or_env("ANTHROPIC_API_KEY")
+    if anthropic_key:
+        model = _read_secret_or_env("ANTHROPIC_MODEL") or rag.DEFAULT_ANTHROPIC_MODEL
+        return "anthropic", anthropic_key, model
+
+    return "ollama", "", rag.DEFAULT_LLM_MODEL
+
+
 index_dir = Path(st.session_state.get("index_dir_override", str(DEFAULT_INDEX_DIR)))
 ollama_url = rag.DEFAULT_OLLAMA_URL
-llm_model = rag.DEFAULT_LLM_MODEL
+llm_provider, llm_api_key, llm_model = _resolve_llm_backend()
 
 index_data: dict[str, Any] | None = None
 fp = _index_fingerprint(index_dir)
@@ -824,8 +1063,9 @@ if fp != (0.0, 0.0):
     except Exception:
         index_data = None
 
-assistant_online = check_ollama_status(ollama_url)
-if assistant_online and index_data is not None:
+ollama_online = check_ollama_status(ollama_url)
+assistant_online = (llm_provider in ("gemini", "anthropic")) or ollama_online
+if ollama_online and index_data is not None and llm_provider == "ollama":
     warm_ollama_once(
         index_data["meta"].get("embed_model", rag.DEFAULT_EMBED_MODEL),
         llm_model,
@@ -882,57 +1122,95 @@ with st.sidebar:
             profile_initials = (_name_parts[0][0] + _name_parts[-1][0]).upper()
         provider_label = "Verified SSO account" if current_user.get("provider") == "oidc" else "Signed-in account"
 
+        safe_initials = html.escape(profile_initials)
+        sidebar_pdf_files = index_data["meta"].get("pdf_files", []) if index_data is not None else []
+        current_lang_pref = str(current_user.get("preferred_lang") or "auto")
+        if current_lang_pref not in LANG_PREF_LABELS:
+            current_lang_pref = "auto"
+
         with st.container(border=True, key="sidebar_profile_card"):
-            with st.popover(
-                f"**{profile_name}**",
-                icon=":material/account_circle:",
-                width="stretch",
-            ):
-                with st.container(horizontal=True, vertical_alignment="center", gap="small"):
-                    st.badge(profile_initials, color="orange")
-                    with st.container(gap=None):
-                        st.markdown(f"**{profile_name}**")
-                        if profile_email:
-                            st.caption(profile_email)
-                st.caption(provider_label)
-                if prev := current_user.get("previous_login_at"):
-                    st.caption(f"Last login: {prev[:16].replace('T', ' ')} UTC")
-                if current_user.get("provider") == "local":
-                    with st.form("edit_profile_form", border=False):
-                        new_name = st.text_input("Display name", value=profile_name, key="prof_edit_name")
-                        new_loc = st.text_input(
-                            "State / District (optional)",
-                            value=str(current_user.get("location") or ""),
-                            placeholder="e.g., Pune, Maharashtra",
-                            key="prof_edit_loc",
-                        )
-                        if st.form_submit_button("Save details", width="stretch", type="primary"):
-                            updated = auth_db.update_user_profile(
-                                current_user_id,
-                                name=new_name,
-                                location=new_loc,
-                            )
-                            if updated is not None:
-                                st.session_state.auth_user = {
-                                    **current_user,
-                                    **updated,
-                                }
-                                st.success("Profile saved.")
-                                st.rerun()
-                st.divider(gap="small")
-                st.button(
-                    "Sign out",
-                    icon=":material/logout:",
-                    type="secondary",
+            pic_col, info_col = st.columns([1, 2.8], vertical_alignment="center", gap="small")
+            with pic_col:
+                with st.container(key="profile_avatar_lg"):
+                    st.html(
+                        f'<div class="profile-avatar-circle" role="img" '
+                        f'aria-label="Profile avatar {safe_initials}">{safe_initials}</div>'
+                    )
+            with info_col:
+                with st.popover(
+                    f"**{profile_name}**",
                     width="stretch",
-                    key="profile_signout_btn",
-                    on_click=_sign_out,
-                )
-            if current_user.get("location"):
-                st.caption(f"{profile_email} · {current_user['location']}" if profile_email else current_user["location"])
-            elif profile_email:
-                st.caption(profile_email)
-        st.caption("Official scheme documents only.")
+                ):
+                    with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+                        st.html(
+                            f'<div class="profile-avatar-circle-sm" role="img" '
+                            f'aria-label="Profile avatar {safe_initials}">{safe_initials}</div>'
+                        )
+                        with st.container(gap=None):
+                            st.markdown(f"**{profile_name}**")
+                            if profile_email:
+                                st.caption(profile_email)
+                    st.caption(provider_label)
+                    st.divider(gap="small")
+
+                    st.button(
+                        "Settings",
+                        icon=":material/settings:",
+                        type="tertiary",
+                        width="stretch",
+                        key="menu_settings_btn",
+                        on_click=show_settings_dialog,
+                        args=(current_user,),
+                    )
+
+                    lang_keys = list(LANG_PREF_LABELS.keys())
+                    st.selectbox(
+                        "Language",
+                        options=lang_keys,
+                        index=lang_keys.index(current_lang_pref),
+                        format_func=lambda code: LANG_PREF_LABELS[code],
+                        key="profile_lang_pref",
+                        on_change=_on_preferred_lang_change,
+                        args=(current_user_id,),
+                    )
+
+                    st.button(
+                        "Help",
+                        icon=":material/help:",
+                        type="tertiary",
+                        width="stretch",
+                        key="menu_help_btn",
+                        on_click=show_help_dialog,
+                        args=(sidebar_pdf_files,),
+                    )
+
+                    st.divider(gap="small")
+                    st.button(
+                        "Sign out",
+                        icon=":material/logout:",
+                        type="secondary",
+                        width="stretch",
+                        key="profile_signout_btn",
+                        on_click=_sign_out,
+                    )
+
+                if current_user.get("location"):
+                    st.caption(
+                        f"{profile_email} · {current_user['location']}"
+                        if profile_email
+                        else current_user["location"]
+                    )
+                elif profile_email:
+                    st.caption(profile_email)
+        last_login_raw = str(current_user.get("last_login_at") or current_user.get("previous_login_at") or "")
+        login_time_text = last_login_raw[:16].replace("T", " ") if last_login_raw else "Active session"
+        safe_login_text = html.escape(login_time_text)
+        st.html(
+            f'<div class="sidebar-login-footer" role="status" aria-label="User signed in">'
+            f'<span class="login-status-pill"><span class="login-status-dot"></span>Signed in</span>'
+            f'<span>{safe_login_text}</span>'
+            f'</div>'
+        )
 
 
 # --- Calm, welcoming header ---
@@ -947,21 +1225,12 @@ st.caption(
     text_alignment="center",
 )
 
-with st.container(horizontal=True, horizontal_alignment="center", gap="small"):
-    if index_data is not None:
-        num_pdfs = index_data["meta"].get("num_pdfs", 0)
-        st.badge(
-            f"{num_pdfs} official scheme PDF{'s' if num_pdfs != 1 else ''}",
-            icon=":material/verified:",
-            color="green",
-        )
-    else:
-        st.badge("Documents being prepared", icon=":material/schedule:", color="orange")
-
-    if assistant_online:
-        st.badge("Ready to help", icon=":material/check_circle:", color="green")
-    else:
-        st.badge("Service offline", icon=":material/power_off:", color="red")
+if not assistant_online:
+    st.warning(
+        "The assistant service is currently offline. Please try again in a moment.",
+        icon=":material/power_off:",
+        title="Service offline",
+    )
 
 st.space("small")
 
@@ -976,16 +1245,30 @@ if index_data is None:
     )
 
 
+def _render_user_message(msg: dict[str, Any]) -> None:
+    """Render a sent user message aligned cleanly on the right without clipping."""
+    safe_text = html.escape(str(msg.get("content") or ""))
+    voice_html = ""
+    if msg.get("via_voice"):
+        v_label = LANGUAGE_LABELS.get(msg.get("voice_lang", ""), "")
+        cap = f"Voice ({html.escape(v_label)})" if v_label else "Voice"
+        voice_html = f'<div class="user-msg-voice">🎤 {cap}</div>'
+    st.html(
+        f'<div class="user-msg-row">'
+        f'<div class="user-msg-bubble">{voice_html}{safe_text}</div>'
+        f'</div>'
+    )
+
+
 # --- Replay chat history ---
 for msg in messages:
-    with st.chat_message(msg["role"]):
-        if msg["role"] == "user":
-            if msg.get("via_voice"):
-                v_label = LANGUAGE_LABELS.get(msg.get("voice_lang", ""), "")
-                st.caption(f":material/mic: Voice ({v_label})" if v_label else ":material/mic: Voice")
-            st.markdown(msg["content"])
-        else:
-            _render_assistant_message(msg, user_id=current_user_id)
+    if msg["role"] == "user":
+        _render_user_message(msg)
+    else:
+        with st.container(key=f"assistant_row_{msg['id']}"):
+            with st.container(key=f"assistant_bubble_{msg['id']}"):
+                with st.chat_message("assistant"):
+                    _render_assistant_message(msg, user_id=current_user_id)
 
 
 # --- Persistent bottom input (typed OR spoken offline via Whisper) ---
@@ -1018,7 +1301,7 @@ if submission and index_data is not None:
                 transcript, detected_voice_lang = transcribe_audio_bytes(
                     audio_file.getvalue(),
                     model_size="base",
-                    language="auto",
+                    language=str(current_user.get("preferred_lang") or "auto"),
                 )
             except Exception as exc:
                 st.error(f"Couldn't understand the audio: {exc}", title="Voice input error")
@@ -1066,130 +1349,150 @@ if prompt and index_data is not None:
     except Exception:
         pass
 
-    with st.chat_message("user"):
-        if via_voice:
-            v_label = LANGUAGE_LABELS.get(detected_voice_lang, "")
-            st.caption(f":material/mic: Voice ({v_label})" if v_label else ":material/mic: Voice")
-        st.markdown(prompt)
+    _render_user_message(user_msg_obj)
 
-    with st.chat_message("assistant"):
-        embed_model = index_data["meta"].get("embed_model", rag.DEFAULT_EMBED_MODEL)
-        lang = rag.detect_language(prompt)
-        msg_id = uuid.uuid4().hex
-        num_pdfs = int(index_data["meta"].get("num_pdfs", 0))
+    live_id = uuid.uuid4().hex
+    with st.container(key=f"assistant_row_live_{live_id}"):
+        with st.container(key=f"assistant_bubble_live_{live_id}"):
+            with st.chat_message("assistant"):
+                embed_model = index_data["meta"].get("embed_model", rag.DEFAULT_EMBED_MODEL)
+                _lang_pref = str(current_user.get("preferred_lang") or "auto")
+                lang = rag.detect_language(prompt) if _lang_pref == "auto" else _lang_pref
+                msg_id = uuid.uuid4().hex
+                num_pdfs = int(index_data["meta"].get("num_pdfs", 0))
 
-        # Instant path for greetings, thanks, goodbyes, and help prompts (0s latency, zero false PDF matches).
-        quick_text = rag.match_quick_reply(prompt, lang, num_docs=num_pdfs)
-        if quick_text is not None:
-            quick_msg = {
-                "id": msg_id,
-                "role": "assistant",
-                "content": quick_text,
-                "language": lang,
-                "mode": "quick",
-                "abstained": False,
-                "quick_reply": True,
-                "grounded_in_docs": False,
-                "citations": [],
-                "dropped_citations": [],
-                "sources": [],
-            }
-            messages.append(quick_msg)
-            try:
-                auth_db.save_chat_message(current_user_id, open_chat_id, quick_msg)
-            except Exception:
-                pass
-            st.rerun()
+                # Instant path for greetings, thanks, goodbyes, and help prompts (0s latency, zero false PDF matches).
+                quick_text = rag.match_quick_reply(prompt, lang, num_docs=num_pdfs)
+                if quick_text is not None:
+                    quick_msg = {
+                        "id": msg_id,
+                        "role": "assistant",
+                        "content": quick_text,
+                        "language": lang,
+                        "mode": "quick",
+                        "abstained": False,
+                        "quick_reply": True,
+                        "grounded_in_docs": False,
+                        "citations": [],
+                        "dropped_citations": [],
+                        "sources": [],
+                    }
+                    messages.append(quick_msg)
+                    try:
+                        auth_db.save_chat_message(current_user_id, open_chat_id, quick_msg)
+                    except Exception:
+                        pass
+                    st.rerun()
 
-        # Exclude the current prompt already appended at messages[-1]
-        prior_history = [
-            {"role": m["role"], "content": m["content"]}
-            for m in messages[:-1]
-            if m.get("role") in ("user", "assistant") and m.get("content") and not m.get("quick_reply")
-        ]
-        retrieval_query = rag.build_retrieval_query(prompt, prior_history)
-        retrieved: list[dict[str, Any]] | None = None
+                # Exclude the current prompt already appended at messages[-1]
+                prior_history = [
+                    {"role": m["role"], "content": m["content"]}
+                    for m in messages[:-1]
+                    if m.get("role") in ("user", "assistant") and m.get("content") and not m.get("quick_reply")
+                ]
+                retrieval_query = rag.build_retrieval_query(prompt, prior_history)
+                retrieved: list[dict[str, Any]] | None = None
 
-        with st.spinner("Checking official scheme documents..."):
-            try:
-                retrieved = cached_retrieve(
-                    retrieval_query.strip(),
-                    fp,
-                    str(index_dir),
-                    DEFAULT_SEARCH_MODE,
-                    DEFAULT_TOP_K,
-                    embed_model,
-                    ollama_url,
-                )
-            except Exception:
-                st.error(
-                    "Sorry, I couldn't check the official documents right now. Please try again in a moment.",
-                    title="Unable to answer right now",
-                )
+                active_search_mode = DEFAULT_SEARCH_MODE if ollama_online else "bm25"
+                with st.spinner("Checking official scheme documents..."):
+                    try:
+                        retrieved = cached_retrieve(
+                            retrieval_query.strip(),
+                            fp,
+                            str(index_dir),
+                            active_search_mode,
+                            DEFAULT_TOP_K,
+                            embed_model,
+                            ollama_url,
+                        )
+                    except Exception:
+                        # Fall back to BM25 keyword search if local embedding server is unavailable.
+                        try:
+                            retrieved = rag.retrieve(
+                                retrieval_query.strip(),
+                                index_data["embeddings"],
+                                index_data["chunks"],
+                                mode="bm25",
+                                top_k=DEFAULT_TOP_K,
+                                bm25_index=index_data["bm25_index"],
+                            )
+                            active_search_mode = "bm25"
+                        except Exception:
+                            st.error(
+                                "Sorry, I couldn't check the official documents right now. Please try again in a moment.",
+                                title="Unable to answer right now",
+                            )
 
-        if retrieved is not None:
-            has_relevant_docs = bool(retrieved) and not rag.is_low_confidence(
-                retrieved[0],
-                DEFAULT_SEARCH_MODE,
-                min_score=DEFAULT_MIN_DENSE_SCORE,
-                min_rerank_score=DEFAULT_MIN_RERANK_SCORE,
-            )
-            doc_context = retrieved if has_relevant_docs else []
-            covered_schemes = index_data["meta"].get("pdf_files", [])
-            tone = rag.detect_tone(prompt)
+                if retrieved is not None:
+                    low_conf = not retrieved or rag.is_low_confidence(
+                        retrieved[0],
+                        active_search_mode,
+                        min_score=DEFAULT_MIN_DENSE_SCORE,
+                        min_rerank_score=DEFAULT_MIN_RERANK_SCORE,
+                    )
+                    scheme_mismatch = bool(retrieved) and rag.is_scheme_mismatch(retrieval_query, retrieved)
+                    has_relevant_docs = not low_conf and not scheme_mismatch
+                    doc_context = retrieved if has_relevant_docs else []
+                    covered_schemes = index_data["meta"].get("pdf_files", [])
+                    tone = rag.detect_tone(prompt)
 
-            system_prompt, user_prompt = rag.build_prompt(
-                prompt,
-                doc_context,
-                lang,
-                conversational=True,
-                has_relevant_docs=has_relevant_docs,
-                covered_schemes=covered_schemes,
-                tone=tone,
-            )
-            try:
-                # Devanagari uses more tokens per word than English, so prevent mid-word cutoff.
-                max_tokens = 280 if lang in ("mr", "hi") else rag.DEFAULT_NUM_PREDICT
-                stream = rag.generate_ollama_stream(
-                    system_prompt,
-                    user_prompt,
-                    model=llm_model,
-                    ollama_url=ollama_url,
-                    num_predict=max_tokens,
-                    temperature=0.25,
-                    conversation_history=prior_history,
-                )
-                raw_answer = str(st.write_stream(stream)).strip()
-                cleaned_answer, valid_citations, dropped_citations = rag.verify_citations(
-                    raw_answer,
-                    doc_context,
-                )
-                final_answer = (
-                    cleaned_answer.strip()
-                    if cleaned_answer.strip()
-                    else rag.IDK_MESSAGES.get(lang, rag.IDK_MESSAGES["en"])
-                )
-                assistant_msg = {
-                    "id": msg_id,
-                    "role": "assistant",
-                    "content": final_answer,
-                    "language": lang,
-                    "mode": DEFAULT_SEARCH_MODE,
-                    "abstained": False,
-                    "quick_reply": False,
-                    "grounded_in_docs": has_relevant_docs,
-                    "citations": valid_citations,
-                    "dropped_citations": dropped_citations,
-                    "sources": doc_context,
-                }
-                messages.append(assistant_msg)
-                try:
-                    auth_db.save_chat_message(current_user_id, open_chat_id, assistant_msg)
-                except Exception:
-                    pass
-                st.rerun()
-            except Exception:
-                st.error(
-                    "Sorry, I couldn't finish writing the answer right now. Please try again in a moment.",
-                    title="Unable to answer right now",
-                )
+                    system_prompt, user_prompt = rag.build_prompt(
+                        prompt,
+                        doc_context,
+                        lang,
+                        conversational=True,
+                        has_relevant_docs=has_relevant_docs,
+                        covered_schemes=covered_schemes,
+                        tone=tone,
+                        is_followup=bool(prior_history),
+                    )
+                    try:
+                        # Devanagari uses more tokens per word than English, so prevent mid-word cutoff.
+                        max_tokens = 280 if lang in ("mr", "hi") else rag.DEFAULT_NUM_PREDICT
+                        if llm_provider in ("gemini", "anthropic"):
+                            max_tokens = max(max_tokens, 700)
+                        stream = rag.generate_llm_stream(
+                            system_prompt,
+                            user_prompt,
+                            provider=llm_provider,
+                            api_key=llm_api_key,
+                            model=llm_model,
+                            ollama_url=ollama_url,
+                            num_predict=max_tokens,
+                            temperature=0.0,
+                            conversation_history=prior_history,
+                        )
+                        raw_answer = str(st.write_stream(stream)).strip()
+                        cleaned_answer, valid_citations, dropped_citations = rag.verify_citations(
+                            raw_answer,
+                            doc_context,
+                        )
+                        final_answer = (
+                            cleaned_answer.strip()
+                            if cleaned_answer.strip()
+                            else rag.IDK_MESSAGES.get(lang, rag.IDK_MESSAGES["en"])
+                        )
+                        assistant_msg = {
+                            "id": msg_id,
+                            "role": "assistant",
+                            "content": final_answer,
+                            "language": lang,
+                            "mode": active_search_mode,
+                            "abstained": False,
+                            "quick_reply": False,
+                            "grounded_in_docs": has_relevant_docs,
+                            "citations": valid_citations,
+                            "dropped_citations": dropped_citations,
+                            "sources": doc_context,
+                        }
+                        messages.append(assistant_msg)
+                        try:
+                            auth_db.save_chat_message(current_user_id, open_chat_id, assistant_msg)
+                        except Exception:
+                            pass
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(
+                            f"Sorry, I couldn't finish writing the answer right now: {exc}",
+                            title="Unable to answer right now",
+                        )

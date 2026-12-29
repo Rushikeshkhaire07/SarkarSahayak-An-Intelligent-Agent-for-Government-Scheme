@@ -31,6 +31,8 @@ except ImportError:
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_LLM_MODEL = os.environ.get("OLLAMA_LLM_MODEL", "llama3.2:latest")
+DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest")
+DEFAULT_ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-20250514")
 DEFAULT_RERANKER_DIR = PROJECT_DIR / "models" / "bge-reranker-v2-m3-onnx"
 DEFAULT_RERANKER_FILE = "onnx/model_int8.onnx"
 DEFAULT_MODE = "hybrid"
@@ -199,9 +201,8 @@ def match_quick_reply(
                 "- **PM स्वनिधी** (स्ट्रीट वेंडर), **PMJJBY** (बीमा), **जन-धन** और **लाडकी बहीण**\n\n"
                 "आज मैं आपकी किस योजना या समस्या में मदद करूँ?"
             )
-        docs_note = f" (currently covering **{num_docs}** official scheme PDFs)" if num_docs else ""
         return (
-            f"Hello! Welcome to **SarkarSahayak**{docs_note}.\n\n"
+            "Hello! Welcome to **SarkarSahayak**.\n\n"
             "I can help you understand government scheme eligibility, benefits, required documents, and next steps "
             "in **English, हिंदी, or मराठी**. Popular topics right now:\n"
             "- **PM-KISAN** (farmers) · **PM-JAY** (health cover)\n"
@@ -250,20 +251,118 @@ def match_quick_reply(
     return None
 
 
+_SCHEME_ALIASES: dict[str, tuple[str, ...]] = {
+    "pmay": ("pmay", "awas", "pradhan mantri awas", "housing for all"),
+    "pmegp": ("pmegp", "employment generation programme"),
+    "mudra": ("mudra", "pmmy"),
+    "pmfby": ("pmfby", "fasal bima", "crop insurance"),
+    "ppf": ("ppf", "public provident fund"),
+    "sukanya": ("sukanya", "ssy"),
+    "apy": ("atal pension", "apy"),
+    "pmmvy": ("pmmvy", "matru vandana"),
+    "pmkvy": ("pmkvy", "kaushal vikas"),
+    "vishwakarma": ("vishwakarma",),
+    "pm_kisan": ("pm-kisan", "pm kisan", "pmkisan", "kisan samman"),
+    "pm_jay": ("pm-jay", "pmjay", "ayushman", "ab-nhpm", "jan arogya"),
+    "pm_surya_ghar": ("surya ghar", "muft bijli", "rooftop solar"),
+    "pm_svanidhi": ("svanidhi", "street vendor"),
+    "pmjdy": ("pmjdy", "jan-dhan", "jan dhan", "जन-धन", "जन धन"),
+    "pmjjby": ("pmjjby", "jeevan jyoti"),
+    "pmsby": ("pmsby", "suraksha bima"),
+    "pmuy": ("pmuy", "ujjwala", "lpg"),
+    "ladki_bahin": ("ladki bahin", "लाडकी बहीण"),
+    "lek_ladki": ("lek ladki", "लेक लाडकी"),
+    "namo_shetkari": ("namo shetkari", "नमो शेतकरी"),
+    "sanjay_gandhi": ("sanjay gandhi", "niradhar", "संजय गांधी", "निराधार", "श्रावणबाळ"),
+    "mjpjay": ("mjpjay", "mahatma jyotirao phule", "महात्मा जोतीराव फुले", "महात्मा ज्योतिराव फुले"),
+}
+
+_CORRECTION_RE = re.compile(
+    r"\b(no\s+no|wrong|incorrect|not\s+that|i\s+meant|i\s+asked\s+(about|for)|that'?s\s+not|stop\s+talking\s+about)\b|"
+    r"(गलत|नहीं\s+नहीं|वो\s+नहीं|नाही\s+नाही|चुकीचे|ते\s+नाही)",
+    flags=re.IGNORECASE,
+)
+
+_PRONOUN_FOLLOWUP_RE = re.compile(
+    r"\b(it|its|this|that|these|those|they|them|their|same)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def detect_mentioned_schemes(text: str) -> list[str]:
+    """Return canonical scheme keys explicitly mentioned in text."""
+    low = (text or "").lower()
+    found: list[str] = []
+    for key, aliases in _SCHEME_ALIASES.items():
+        if any(a in low for a in aliases):
+            found.append(key)
+    return found
+
+
+def is_scheme_mismatch(query: str, retrieved: list[dict[str, Any]]) -> bool:
+    """Return True if the query names specific scheme(s) absent from all retrieved chunks."""
+    wanted = detect_mentioned_schemes(query)
+    if not wanted or not retrieved:
+        return False
+    haystack = " ".join(
+        f"{item.get('file', '')} {item.get('text', '')}".lower()
+        for item in retrieved
+    )
+    for key in wanted:
+        aliases = _SCHEME_ALIASES[key]
+        if any(a in haystack for a in aliases):
+            return False
+    return True
+
+
+_DISCOVERY_RE = re.compile(
+    r"\b(which\s+(gov\w*\s+)?schemes?|what\s+schemes?|all\s+schemes?|any\s+scheme|suggest\s+(a\s+)?scheme|"
+    r"i\s+(want|need)\s+to\s+(build|start|open|buy|get|study|farm)|provide\s+facilit\w*|help\s+(me|my\s+problem))\b|"
+    r"(कौन\s*सी\s*योजना|कोणती\s*योजना|कोणत्या\s*योजना)",
+    flags=re.IGNORECASE,
+)
+
+
+def is_discovery_query(text: str) -> bool:
+    """Return True when the user is asking which scheme(s) can help with a goal or problem."""
+    if detect_mentioned_schemes(text):
+        return False
+    return bool(_DISCOVERY_RE.search(text or ""))
+def is_correction(text: str) -> bool:
+    """Return True when the user is correcting the assistant's previous wrong reply."""
+    return bool(_CORRECTION_RE.search(text or ""))
+
+
 def build_retrieval_query(
     prompt: str,
     prior_history: list[dict[str, str]] | None = None,
     *,
     short_word_limit: int = 6,
 ) -> str:
-    """Enrich short follow-up questions with the previous user message for better retrieval."""
+    """Enrich short or pronoun follow-up questions with the active scheme/topic from prior turns."""
     cleaned = (prompt or "").strip()
     if not prior_history or not cleaned:
         return cleaned
-    words = cleaned.split()
-    if len(words) > short_word_limit:
+
+    # If the user explicitly names a scheme (e.g. "no no tell me pmay benefits"), search for that directly!
+    if detect_mentioned_schemes(cleaned):
         return cleaned
-    # Look back for the most recent substantive user message (skip greetings).
+
+    words = cleaned.split()
+    needs_context = len(words) <= short_word_limit or bool(_PRONOUN_FOLLOWUP_RE.search(cleaned))
+    if not needs_context:
+        return cleaned
+
+    # Prefer the scheme explicitly named in the most recent assistant reply (fixes "i need a house -> PMAY -> and what its benefit").
+    for item in reversed(prior_history):
+        if item.get("role") == "assistant":
+            asst_schemes = detect_mentioned_schemes(item.get("content") or "")
+            if asst_schemes:
+                anchor = _SCHEME_ALIASES[asst_schemes[0]][0].upper()
+                return f"{anchor} {cleaned}"[:240]
+            break
+
+    # Otherwise look back for the most recent substantive user message (skip greetings).
     for item in reversed(prior_history):
         if item.get("role") != "user":
             continue
@@ -272,8 +371,7 @@ def build_retrieval_query(
             continue
         if prev.lower() == cleaned.lower():
             continue
-        combined = f"{prev} {cleaned}"
-        return combined[:240]
+        return f"{prev} {cleaned}"[:240]
     return cleaned
 
 
@@ -690,11 +788,13 @@ def build_prompt(
     has_relevant_docs: bool = True,
     covered_schemes: list[str] | None = None,
     tone: str | None = None,
+    is_followup: bool = False,
 ) -> tuple[str, str]:
     """Construct prompts for either strict evaluation RAG or natural, tone-aware chat mode."""
     lang_name = LANGUAGE_NAMES.get(lang, "English")
     idk_phrase = IDK_MESSAGES.get(lang, IDK_MESSAGES["en"])
     active_tone = tone or detect_tone(question)
+    correcting = is_correction(question)
 
     context_blocks = []
     for item in retrieved:
@@ -720,47 +820,78 @@ def build_prompt(
                 f"Reply strictly in clear, warm, natural {lang_name} that any citizen can easily follow."
             )
 
-        tone_rule = (
-            "1. The user may be facing hardship: open with 1 sincere, caring sentence of empathy before giving clear help. Never sound robotic."
-            if active_tone == "distress"
-            else "1. Open directly and warmly with the actual answer (do NOT apologize or say 'sorry you are facing challenges' for a normal question)."
-        )
+        if correcting:
+            tone_rule = (
+                "1. The user is correcting a previous misunderstanding: briefly and politely apologize for the mix-up in ONE short line "
+                "(e.g., 'Sorry about that mix-up!'), then immediately give the exact answer to what they actually asked."
+            )
+        elif active_tone == "distress":
+            tone_rule = (
+                "1. The user is facing hardship: open with 1 sincere, caring sentence of empathy before giving clear help. Never sound robotic."
+            )
+        elif is_followup:
+            tone_rule = (
+                "1. Continue the conversation naturally WITHOUT saying 'Hello!' or restarting. Go straight into the answer."
+            )
+        else:
+            tone_rule = (
+                "1. Open directly and warmly with the actual answer (do NOT apologize or say 'sorry you are facing challenges' for a normal question)."
+            )
 
         schemes_hint = ""
         if covered_schemes:
             schemes_hint = "Official PDFs available here: " + ", ".join(covered_schemes[:12]) + ".\n"
 
+        discovery = is_discovery_query(question)
+        if discovery:
+            format_block = (
+                "FORMAT (the user is asking which schemes help with their goal/problem):\n"
+                "**Matching Government Schemes:**\n"
+                "- List ALL relevant official Indian Central/State schemes in clear bullet points (each bullet: **Scheme Name** — 1 short accurate line on the facility/support it provides).\n"
+                "**Next steps:**\n"
+                "1. Advise the user directly to check their eligibility on myscheme.gov.in or at a local CSC/office (do not say 'Mention').\n"
+            )
+        else:
+            format_block = (
+                "FORMAT (use simple, everyday language; skip a section only if it truly does not apply):\n"
+                "**Scheme:** 1 short line explaining the scheme.\n"
+                "**Key benefits:**\n- Short, clear bullet points.\n"
+                "**Process (step by step):**\n1. Simple, clear action steps.\n"
+            )
+
         if has_relevant_docs and context_text:
             system_prompt = (
                 "You are SarkarSahayak, a helpful, trustworthy Indian government scheme guide.\n"
+                f"{format_block}"
                 "RULES:\n"
                 f"{tone_rule}\n"
-                "2. Keep your reply concise, practical, and easy to read (about 80-120 words, short bullets).\n"
-                "3. Rely strictly on facts in the Official Excerpts for scheme rules, amounts, and documents. Cite the exact header [file, p. page]. Never invent numbers, dates, or citations.\n"
-                "4. If a specific detail the user asked is missing from the Excerpts, state that clearly and suggest checking the official portal or nearest office.\n"
-                "5. End with 1 brief, relevant follow-up question.\n"
+                "2. Keep every point short, simple, and easy to understand (about 120-200 words total).\n"
+                "3. Rely strictly on facts in the Official Excerpts for scheme rules, amounts, and documents. Cite the exact header [file, p. page]. Never guess or invent numbers, dates, or citations.\n"
+                "4. If a requested detail is missing from the Excerpts, state that clearly instead of guessing.\n"
+                "5. End with 1 brief follow-up question (e.g., asking which scheme from the list they want full eligibility & steps for).\n"
                 f"6. {lang_instruction}"
             )
             user_prompt = (
                 f"Official Excerpts:\n{context_text}\n\n"
                 f"User question: {question}\n"
-                f"Answer clearly in {lang_name} using the Excerpts, cite [file, p. page], and give helpful next steps:"
+                f"Answer accurately and simply in {lang_name} using the format above and cite [file, p. page]:"
             )
         else:
             system_prompt = (
                 "You are SarkarSahayak, a helpful, trustworthy Indian government scheme assistant.\n"
                 f"{schemes_hint}"
+                f"{format_block}"
                 "RULES:\n"
                 f"{tone_rule}\n"
-                "2. Answer the user's actual question directly and practically (about 70-110 words).\n"
-                "3. Never fabricate [file, p. page] citations, exact Rupee amounts, interest rates, or official deadlines.\n"
-                "4. Briefly note that this is general guidance (not matched to our uploaded PDFs) and point to myscheme.gov.in or a local CSC/bank/office.\n"
-                "5. End with 1 brief follow-up question (do not repeat previous replies).\n"
+                "2. Keep every bullet short, accurate, and easy to understand (about 120-200 words total).\n"
+                "3. Only list real, established Indian government schemes you are certain about. Never fabricate [file, p. page] citations, unverified Rupee amounts, interest rates, or deadlines.\n"
+                "4. Briefly note that this is general guidance (not matched to our uploaded PDFs) and point to myscheme.gov.in or a local CSC/bank/office for exact current rules.\n"
+                "5. End with 1 brief follow-up question asking which scheme they want step-by-step details for.\n"
                 f"6. {lang_instruction}"
             )
             user_prompt = (
                 f"User question: {question}\n"
-                f"Give clear, practical guidance in {lang_name} with next steps:"
+                f"Give an accurate, simple answer in {lang_name} using the format above:"
             )
         return system_prompt, user_prompt
 
@@ -878,6 +1009,7 @@ def generate_ollama_stream(
         )
 
     try:
+        resp.encoding = "utf-8"
         for line in resp.iter_lines(decode_unicode=True):
             if not line:
                 continue
@@ -889,6 +1021,208 @@ def generate_ollama_stream(
                 break
     finally:
         resp.close()
+
+
+def generate_gemini_stream(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    api_key: str,
+    model: str = DEFAULT_GEMINI_MODEL,
+    timeout: int = 60,
+    max_tokens: int = 512,
+    temperature: float = 0.25,
+    conversation_history: list[dict[str, str]] | None = None,
+) -> Iterator[str]:
+    """Stream grounded responses from Google Gemini REST API (SSE) with no extra SDK."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
+    contents: list[dict[str, Any]] = []
+    if conversation_history:
+        for item in conversation_history[-4:]:
+            role = item.get("role")
+            text = (item.get("content") or "").strip()
+            if role not in ("user", "assistant") or not text:
+                continue
+            contents.append(
+                {
+                    "role": "model" if role == "assistant" else "user",
+                    "parts": [{"text": text[:400]}],
+                }
+            )
+    contents.append({"role": "user", "parts": [{"text": user_prompt}]})
+
+    payload: dict[str, Any] = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": contents,
+        "generationConfig": {
+            "temperature": temperature,
+            "maxOutputTokens": max_tokens,
+        },
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
+    models_to_try = [model]
+    for fallback_model in ("gemini-flash-lite-latest", "gemini-3-flash-preview"):
+        if fallback_model not in models_to_try:
+            models_to_try.append(fallback_model)
+
+    resp = None
+    last_status = None
+    for candidate_model in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:streamGenerateContent?alt=sse"
+        try:
+            r = requests.post(url, headers=headers, json=payload, stream=True, timeout=timeout)
+        except requests.RequestException as exc:
+            raise RuntimeError("Could not reach the Gemini API. Please check your internet connection.") from exc
+        if r.status_code == 200:
+            resp = r
+            break
+        last_status = r.status_code
+        r.close()
+        if last_status not in (404, 429, 503):
+            break
+
+    if resp is None:
+        raise RuntimeError(
+            f"Gemini API returned HTTP {last_status}. Check GEMINI_API_KEY, model '{model}', and quota."
+        )
+
+    try:
+        resp.encoding = "utf-8"
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if not raw_line or not raw_line.startswith("data:"):
+                continue
+            data_str = raw_line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                evt = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            for cand in evt.get("candidates") or []:
+                for part in (cand.get("content") or {}).get("parts") or []:
+                    if part.get("thought"):
+                        continue
+                    text = part.get("text")
+                    if text:
+                        yield text
+    finally:
+        resp.close()
+
+
+def generate_anthropic_stream(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    api_key: str,
+    model: str = DEFAULT_ANTHROPIC_MODEL,
+    timeout: int = 60,
+    max_tokens: int = 512,
+    temperature: float = 0.25,
+    conversation_history: list[dict[str, str]] | None = None,
+) -> Iterator[str]:
+    """Stream grounded responses from Anthropic Messages REST API (SSE) with no extra SDK."""
+    url = "https://api.anthropic.com/v1/messages"
+    messages = build_chat_messages(
+        system_prompt,
+        user_prompt,
+        conversation_history=conversation_history,
+        max_history_messages=4,
+        max_history_chars=400,
+    )
+    # Anthropic takes system prompt as a top-level field, not inside messages.
+    chat_messages = [m for m in messages if m["role"] in ("user", "assistant")]
+    payload: dict[str, Any] = {
+        "model": model,
+        "system": system_prompt,
+        "messages": chat_messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": True,
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+    try:
+        resp = requests.post(url, headers=headers, json=payload, stream=True, timeout=timeout)
+    except requests.RequestException as exc:
+        raise RuntimeError("Could not reach the Anthropic API. Please check your internet connection.") from exc
+
+    if resp.status_code != 200:
+        status = resp.status_code
+        resp.close()
+        raise RuntimeError(
+            f"Anthropic API returned HTTP {status}. Check ANTHROPIC_API_KEY, model '{model}', and credits."
+        )
+
+    try:
+        resp.encoding = "utf-8"
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if not raw_line or not raw_line.startswith("data:"):
+                continue
+            data_str = raw_line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                evt = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if evt.get("type") == "content_block_delta":
+                delta = evt.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    yield delta["text"]
+    finally:
+        resp.close()
+
+
+def generate_llm_stream(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    provider: str = "ollama",
+    api_key: str = "",
+    model: str = DEFAULT_LLM_MODEL,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    num_predict: int = DEFAULT_NUM_PREDICT,
+    temperature: float = 0.25,
+    conversation_history: list[dict[str, str]] | None = None,
+) -> Iterator[str]:
+    """Dispatch streaming generation to Gemini, Anthropic, or local Ollama."""
+    if provider == "gemini" and api_key:
+        yield from generate_gemini_stream(
+            system_prompt,
+            user_prompt,
+            api_key=api_key,
+            model=model or DEFAULT_GEMINI_MODEL,
+            max_tokens=max(num_predict, 700),
+            temperature=temperature,
+            conversation_history=conversation_history,
+        )
+        return
+    if provider == "anthropic" and api_key:
+        yield from generate_anthropic_stream(
+            system_prompt,
+            user_prompt,
+            api_key=api_key,
+            model=model or DEFAULT_ANTHROPIC_MODEL,
+            max_tokens=max(num_predict, 700),
+            temperature=temperature,
+            conversation_history=conversation_history,
+        )
+        return
+    yield from generate_ollama_stream(
+        system_prompt,
+        user_prompt,
+        model=model or DEFAULT_LLM_MODEL,
+        ollama_url=ollama_url,
+        num_predict=num_predict,
+        temperature=temperature,
+        conversation_history=conversation_history,
+    )
 
 
 def warm_models(
