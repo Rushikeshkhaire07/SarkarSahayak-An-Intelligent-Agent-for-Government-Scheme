@@ -19,6 +19,14 @@ A local-first RAG assistant that answers questions about government schemes in *
 
 ---
 
+## System Architechure 
+
+
+<img src="docs/architecture.jpg" alt="SarkarSahayak Architecture" width="800" />
+
+
+
+
 
 ## Stack
 
