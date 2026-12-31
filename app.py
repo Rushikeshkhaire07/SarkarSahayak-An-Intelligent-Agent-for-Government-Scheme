@@ -63,7 +63,7 @@ PROVIDER_DISPLAY = {
     "google": ("Continue with Google", ":material/account_circle:"),
     "microsoft": ("Continue with Microsoft", ":material/business:"),
     "auth0": ("Continue with Auth0", ":material/verified_user:"),
-    "default": ("Sign in", ":material/login:"),
+    "default": ("Login", ":material/login:"),
 }
 
 
@@ -531,11 +531,13 @@ def _render_login_page(providers: list[str | None]) -> None:
         st.space("small")
 
         with st.container(border=True):
+            if st.session_state.pop("_switch_to_login", False):
+                st.session_state["auth_mode"] = "signin"
             with st.container(horizontal_alignment="center"):
                 auth_mode = st.segmented_control(
                     "Authentication mode",
                     options=["signin", "register"],
-                    format_func=lambda k: "Sign in" if k == "signin" else "Register",
+                    format_func=lambda k: "Login" if k == "signin" else "Register",
                     default="signin",
                     label_visibility="collapsed",
                     key="auth_mode",
@@ -545,11 +547,14 @@ def _render_login_page(providers: list[str | None]) -> None:
 
             if auth_mode == "signin":
                 st.subheader("Welcome back", anchor=False, text_alignment="center")
+                login_notice = st.session_state.pop("_login_notice", "")
+                if login_notice:
+                    st.success(login_notice, icon=":material/check_circle:")
                 with st.form("signin_form", border=False):
                     email = st.text_input("Email address", placeholder="you@example.com", key="signin_email")
                     password = st.text_input("Password", type="password", placeholder="Enter your password", key="signin_password")
                     submitted = st.form_submit_button(
-                        "Sign in",
+                        "Login",
                         icon=":material/login:",
                         type="primary",
                         width="stretch",
@@ -592,7 +597,8 @@ def _render_login_page(providers: list[str | None]) -> None:
                             auth_db.update_user_profile(str(user["id"]), theme_mode=user["theme_mode"])
                         except Exception:
                             pass
-                        _persist_login_session(user)
+                        st.session_state["_switch_to_login"] = True
+                        st.session_state["_login_notice"] = "Account created successfully! Please log in to continue."
                         st.rerun()
                     else:
                         st.error(msg, icon=":material/error:")
@@ -616,7 +622,7 @@ def _render_login_page(providers: list[str | None]) -> None:
 
         st.space("small")
         with st.container(horizontal=True, horizontal_alignment="center", gap="small"):
-            st.badge("Secure sign-in", icon=":material/verified_user:", color="blue")
+            st.badge("Secure login", icon=":material/verified_user:", color="blue")
             st.badge("English · हिंदी · मराठी", icon=":material/translate:", color="gray")
             st.badge("Official PDFs only", icon=":material/verified:", color="green")
 
@@ -1004,13 +1010,12 @@ def _new_chat(user_id: str) -> None:
 active_theme = _init_theme_mode()
 _apply_theme_mode(active_theme)
 
-with st.container(horizontal=True, horizontal_alignment="right", key="top_right_theme"):
-    _render_theme_button(key="theme_toggle_global")
-
 oidc_providers = _get_oidc_providers()
 current_user = _get_current_user()
 
 if current_user is None:
+    with st.container(horizontal=True, horizontal_alignment="right", key="top_right_theme"):
+        _render_theme_button(key="theme_toggle_global")
     _render_login_page(oidc_providers)
     st.stop()
 
@@ -1073,10 +1078,11 @@ if ollama_online and index_data is not None and llm_provider == "ollama":
     )
 
 
-# --- Minimal citizen-friendly sidebar (NO upload controls!) ---
+# --- Minimal citizen-friendly sidebar matching user wireframe ---
 with st.sidebar:
+    st.markdown("### Sarkar Sahayak")
     st.button(
-        "New question",
+        "New chat",
         icon=":material/add:",
         width="stretch",
         type="primary",
@@ -1085,9 +1091,9 @@ with st.sidebar:
     )
 
     recent_ids = [cid for cid in reversed(list(chats.keys())) if chats[cid]]
-    st.caption("Past searches")
-    if recent_ids:
-        with st.container(height=280, border=False, gap=None):
+    st.caption("Past search history")
+    with st.container(height=360, border=True, gap=None):
+        if recent_ids:
             for cid in recent_ids[:30]:
                 first_text = chats[cid][0]["content"].strip().replace("\n", " ")
                 title = first_text[:34] + ("..." if len(first_text) > 34 else "")
@@ -1101,14 +1107,8 @@ with st.sidebar:
                     on_click=_open_chat,
                     args=(cid,),
                 )
-    else:
-        st.caption("No past searches yet.")
-
-    if index_data is not None:
-        pdf_files = index_data["meta"].get("pdf_files", [])
-        with st.expander(f"Covered schemes ({len(pdf_files)})", icon=":material/library_books:", expanded=False):
-            for fname in pdf_files:
-                st.caption(f"• {fname}")
+        else:
+            st.caption("No past searches yet.")
 
     with st.container(key="sidebar_profile_footer"):
         profile_name = str(current_user.get("name") or "User").strip()
@@ -1129,7 +1129,7 @@ with st.sidebar:
             current_lang_pref = "auto"
 
         with st.container(border=True, key="sidebar_profile_card"):
-            pic_col, info_col = st.columns([1, 2.8], vertical_alignment="center", gap="small")
+            pic_col, info_col, set_col = st.columns([0.9, 2.0, 1.3], vertical_alignment="center", gap="small")
             with pic_col:
                 with st.container(key="profile_avatar_lg"):
                     st.html(
@@ -1137,8 +1137,12 @@ with st.sidebar:
                         f'aria-label="Profile avatar {safe_initials}">{safe_initials}</div>'
                     )
             with info_col:
+                st.markdown(f"**{profile_name}**")
+            with set_col:
                 with st.popover(
-                    f"**{profile_name}**",
+                    "",
+                    icon=":material/settings:",
+                    help="Settings",
                     width="stretch",
                 ):
                     with st.container(horizontal=True, vertical_alignment="center", gap="small"):
@@ -1162,6 +1166,8 @@ with st.sidebar:
                         on_click=show_settings_dialog,
                         args=(current_user,),
                     )
+
+                    _render_theme_button(key="sidebar_theme_toggle", width="stretch")
 
                     lang_keys = list(LANG_PREF_LABELS.keys())
                     st.selectbox(
@@ -1194,31 +1200,9 @@ with st.sidebar:
                         on_click=_sign_out,
                     )
 
-                if current_user.get("location"):
-                    st.caption(
-                        f"{profile_email} · {current_user['location']}"
-                        if profile_email
-                        else current_user["location"]
-                    )
-                elif profile_email:
-                    st.caption(profile_email)
-        last_login_raw = str(current_user.get("last_login_at") or current_user.get("previous_login_at") or "")
-        login_time_text = last_login_raw[:16].replace("T", " ") if last_login_raw else "Active session"
-        safe_login_text = html.escape(login_time_text)
-        st.html(
-            f'<div class="sidebar-login-footer" role="status" aria-label="User signed in">'
-            f'<span class="login-status-pill"><span class="login-status-dot"></span>Signed in</span>'
-            f'<span>{safe_login_text}</span>'
-            f'</div>'
-        )
-
 
 # --- Calm, welcoming header ---
 st.title("SarkarSahayak", text_alignment="center")
-st.markdown(
-    "**An Intelligent Agent for Government Scheme Information Using Retrieval-Augmented Generation**",
-    text_alignment="center",
-)
 st.caption(
     "Ask anything or describe your situation in English, हिंदी, or मराठी — typed or by voice. "
     "I'll answer using official scheme documents when matched and guide you step by step.",
@@ -1253,11 +1237,28 @@ def _render_user_message(msg: dict[str, Any]) -> None:
         v_label = LANGUAGE_LABELS.get(msg.get("voice_lang", ""), "")
         cap = f"Voice ({html.escape(v_label)})" if v_label else "Voice"
         voice_html = f'<div class="user-msg-voice">🎤 {cap}</div>'
-    st.html(
-        f'<div class="user-msg-row">'
-        f'<div class="user-msg-bubble">{voice_html}{safe_text}</div>'
-        f'</div>'
-    )
+    if safe_text or voice_html:
+        st.html(
+            f'<div class="user-msg-row">'
+            f'<div class="user-msg-bubble">{voice_html}{safe_text}</div>'
+            f'</div>'
+        )
+    attachments = msg.get("attachments") or []
+    if attachments:
+        _, media_col = st.columns([1.4, 2.6])
+        with media_col:
+            for att in attachments:
+                raw_bytes = att.get("bytes")
+                name = str(att.get("name") or "attachment")
+                kind = att.get("kind", "image")
+                if raw_bytes:
+                    if kind == "video":
+                        st.video(raw_bytes)
+                    else:
+                        st.image(raw_bytes, caption=name, width="stretch")
+                else:
+                    icon = ":material/videocam:" if kind == "video" else ":material/image:"
+                    st.caption(f"{icon} {name}")
 
 
 # --- Replay chat history ---
@@ -1271,9 +1272,14 @@ for msg in messages:
                     _render_assistant_message(msg, user_id=current_user_id)
 
 
-# --- Persistent bottom input (typed OR spoken offline via Whisper) ---
+# --- Persistent bottom input (typed, media attachment, OR spoken offline via Whisper) ---
+MEDIA_FILE_TYPES = ["png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "avi", "mkv", "webm"]
+VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+
 submission: ChatInputValue | str | None = st.chat_input(
-    "Type or tap the mic to ask in English, हिंदी, or मराठी...",
+    "Ask in English, हिंदी, or मराठी...",
+    accept_file="multiple",
+    file_type=MEDIA_FILE_TYPES,
     accept_audio=True,
     audio_sample_rate=16000,
     submit_mode="disable",
@@ -1284,14 +1290,29 @@ submission: ChatInputValue | str | None = st.chat_input(
 prompt: str | None = None
 via_voice = False
 detected_voice_lang = ""
+attached_media: list[dict[str, Any]] = []
 
 if submission and index_data is not None:
     if isinstance(submission, str):
         typed_text = submission.strip()
         audio_file = None
+        raw_files = []
     else:
         typed_text = (submission.text or "").strip()
         audio_file = submission.audio
+        raw_files = list(getattr(submission, "files", None) or [])
+
+    for f in raw_files:
+        ext = Path(f.name).suffix.lower()
+        kind = "video" if ext in VIDEO_EXTS else "image"
+        attached_media.append(
+            {
+                "name": f.name,
+                "kind": kind,
+                "type": getattr(f, "type", "") or "",
+                "bytes": f.getvalue(),
+            }
+        )
 
     transcript = ""
     if audio_file is not None:
@@ -1307,7 +1328,7 @@ if submission and index_data is not None:
                 st.error(f"Couldn't understand the audio: {exc}", title="Voice input error")
 
     combined = " ".join(part for part in (typed_text, transcript) if part).strip()
-    if via_voice and not combined:
+    if via_voice and not combined and not attached_media:
         st.warning(
             "I couldn't hear clear speech. Please try speaking closer to the mic or type your question.",
             icon=":material/mic_off:",
@@ -1315,6 +1336,8 @@ if submission and index_data is not None:
         )
     elif combined:
         prompt = combined
+    elif attached_media:
+        prompt = "Shared media"
 
 # Quick-start suggestions when the chat is empty
 if not messages and index_data is not None and assistant_online:
@@ -1342,10 +1365,17 @@ if prompt and index_data is not None:
         "via_voice": via_voice,
         "voice_lang": detected_voice_lang,
     }
+    if attached_media:
+        user_msg_obj["attachments"] = attached_media
     messages.append(user_msg_obj)
     chats[open_chat_id] = chats.pop(open_chat_id)
     try:
-        auth_db.save_chat_message(current_user_id, open_chat_id, user_msg_obj)
+        db_user_msg = dict(user_msg_obj)
+        if attached_media:
+            db_user_msg["attachments"] = [
+                {"name": a["name"], "kind": a["kind"], "type": a["type"]} for a in attached_media
+            ]
+        auth_db.save_chat_message(current_user_id, open_chat_id, db_user_msg)
     except Exception:
         pass
 
@@ -1386,7 +1416,11 @@ if prompt and index_data is not None:
 
                 # Exclude the current prompt already appended at messages[-1]
                 prior_history = [
-                    {"role": m["role"], "content": m["content"]}
+                    {
+                        "role": m["role"],
+                        "content": m["content"],
+                        "sources": m.get("sources") or [],
+                    }
                     for m in messages[:-1]
                     if m.get("role") in ("user", "assistant") and m.get("content") and not m.get("quick_reply")
                 ]

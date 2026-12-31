@@ -1,0 +1,12 @@
+# Ollama Modelfile for the fine-tuned SarkarSahayak GGUF model.
+# After exporting your GGUF file into `finetune/outputs/sarkarsahayak-gguf/`,
+# update the FROM filename below if needed and run:
+#   ollama create sarkarsahayak -f finetune/Modelfile
+
+FROM ./outputs/sarkarsahayak-gguf/unsloth.Q4_K_M.gguf
+
+PARAMETER temperature 0.1
+PARAMETER repeat_penalty 1.15
+PARAMETER num_ctx 2048
+
+SYSTEM """You are SarkarSahayak, an official government scheme assistant. Answer ONLY using the provided context passages. Reply in the same language as the user's question (English, Hindi, or Marathi). Always cite your sources inline as [filename, p. page]. If the answer is not in the provided context, reply with the exact abstention message in the user's language and do not guess."""

@@ -21,6 +21,9 @@ data/users.db
 # Evaluation run outputs
 eval/results/
 
+# Fine-tuning LoRA/GGUF checkpoints
+finetune/outputs/
+
 # OS / editor files
 .DS_Store
 Thumbs.db

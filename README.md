@@ -34,12 +34,22 @@ Python · PyMuPDF · Tesseract OCR · BGE-M3 (Ollama) · NumPy · rank-bm25 · `
 
 ---
 
+## Architecture & Working Flow
+
+![SarkarSahayak Architecture](docs/architecture.jpg)
+
+![SarkarSahayak Working Flow](docs/working_flow.jpg)
+
+---
+
 ## Setup
 
 ### 1. Python dependencies
-Using the existing virtual environment (`d:\Mistrack\venv`):
+Create and activate a dedicated virtual environment inside `gov_schemes_rag`:
 ```powershell
-D:\Mistrack\venv\Scripts\pip.exe install -r d:\Mistrack\gov_schemes_rag\requirements.txt
+cd "d:\Goverment Scheme RAG\gov_schemes_rag"
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
 ```
 
 ### 2. Tesseract OCR language packs
@@ -58,15 +68,15 @@ ollama pull llama3.2:latest
 ### 1. Add PDFs and ingest
 Copy your government scheme PDFs into `data/raw/`, then run:
 ```powershell
-cd d:\Mistrack\gov_schemes_rag
-D:\Mistrack\venv\Scripts\python.exe ingest.py
+cd "d:\Goverment Scheme RAG\gov_schemes_rag"
+.\.venv\Scripts\python.exe ingest.py
 ```
 Useful flags: `--ocr-dpi 300` (sharper scans), `--no-ocr`, `--force-ocr`, `--no-embed`, `--chunk-size 900`, `--overlap 150`.
 
 ### 2. Ask questions from the command line
 ```powershell
-D:\Mistrack\venv\Scripts\python.exe rag.py "Your question here"
-D:\Mistrack\venv\Scripts\python.exe rag.py --mode hybrid_rerank   # interactive mode
+.\.venv\Scripts\python.exe rag.py "Your question here"
+.\.venv\Scripts\python.exe rag.py --mode hybrid_rerank   # interactive mode
 ```
 Modes: `dense`, `bm25`, `hybrid`, `hybrid_rerank` (default).
 
@@ -78,17 +88,17 @@ id,question,language,answerable,expected_file,expected_page,expected_keywords
 Then run:
 ```powershell
 # Fast retrieval-only comparison (baseline vs hybrid vs hybrid + reranker)
-D:\Mistrack\venv\Scripts\python.exe eval.py --mode compare --retrieval-only
+.\.venv\Scripts\python.exe eval.py --mode compare --retrieval-only
 
 # Full comparison including Ollama answers, citations, abstention, and language match
-D:\Mistrack\venv\Scripts\python.exe eval.py --mode compare
+.\.venv\Scripts\python.exe eval.py --mode compare
 ```
 Reports are saved as JSON and CSV in `eval/results/`.
 
 ### 4. Launch the Streamlit app
 ```powershell
-cd d:\Mistrack\gov_schemes_rag
-D:\Mistrack\venv\Scripts\streamlit.exe run app.py
+cd "d:\Goverment Scheme RAG\gov_schemes_rag"
+.\.venv\Scripts\streamlit.exe run app.py
 ```
 ---
 

@@ -288,6 +288,12 @@ _PRONOUN_FOLLOWUP_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_FOLLOWUP_INTENT_RE = re.compile(
+    r"\b(benefits?|eligib\w*|documents?|apply|process|subsidy|loan|amount|limit|criteria|features?|details?|who\s+can)\b|"
+    r"(लाभ|फायदे|पात्रता|कागदपत्रे|दस्तावेज|अर्ज|आवेदन)",
+    flags=re.IGNORECASE,
+)
+
 
 def detect_mentioned_schemes(text: str) -> list[str]:
     """Return canonical scheme keys explicitly mentioned in text."""
@@ -335,11 +341,11 @@ def is_correction(text: str) -> bool:
 
 def build_retrieval_query(
     prompt: str,
-    prior_history: list[dict[str, str]] | None = None,
+    prior_history: list[dict[str, Any]] | None = None,
     *,
-    short_word_limit: int = 6,
+    short_word_limit: int = 10,
 ) -> str:
-    """Enrich short or pronoun follow-up questions with the active scheme/topic from prior turns."""
+    """Enrich short or pronoun/topic follow-up questions with the active scheme/topic from prior turns."""
     cleaned = (prompt or "").strip()
     if not prior_history or not cleaned:
         return cleaned
@@ -349,17 +355,27 @@ def build_retrieval_query(
         return cleaned
 
     words = cleaned.split()
-    needs_context = len(words) <= short_word_limit or bool(_PRONOUN_FOLLOWUP_RE.search(cleaned))
+    needs_context = (
+        len(words) <= short_word_limit
+        or bool(_PRONOUN_FOLLOWUP_RE.search(cleaned))
+        or bool(_FOLLOWUP_INTENT_RE.search(cleaned))
+    )
     if not needs_context:
         return cleaned
 
-    # Prefer the scheme explicitly named in the most recent assistant reply (fixes "i need a house -> PMAY -> and what its benefit").
+    # Prefer scheme(s) from the most recent assistant reply (sources first, then mentioned scheme names).
     for item in reversed(prior_history):
         if item.get("role") == "assistant":
+            source_files = " ".join(str(s.get("file", "")) for s in (item.get("sources") or []))
+            source_schemes = detect_mentioned_schemes(source_files)
             asst_schemes = detect_mentioned_schemes(item.get("content") or "")
-            if asst_schemes:
-                anchor = _SCHEME_ALIASES[asst_schemes[0]][0].upper()
-                return f"{anchor} {cleaned}"[:240]
+            ordered_schemes: list[str] = []
+            for key in source_schemes + asst_schemes:
+                if key not in ordered_schemes:
+                    ordered_schemes.append(key)
+            if ordered_schemes:
+                anchors = " ".join(_SCHEME_ALIASES[k][0].upper() for k in ordered_schemes[:3])
+                return f"{anchors} {cleaned}"[:240]
             break
 
     # Otherwise look back for the most recent substantive user message (skip greetings).
@@ -847,7 +863,7 @@ def build_prompt(
             format_block = (
                 "FORMAT (the user is asking which schemes help with their goal/problem):\n"
                 "**Matching Government Schemes:**\n"
-                "- List ALL relevant official Indian Central/State schemes in clear bullet points (each bullet: **Scheme Name** — 1 short accurate line on the facility/support it provides).\n"
+                "- ONLY list official Indian Central/State schemes that are directly relevant to the user's specific goal/problem (never include unrelated schemes just because they are in the PDF list). Each bullet: **Scheme Name** — 1 short accurate line on the facility/support it provides.\n"
                 "**Next steps:**\n"
                 "1. Advise the user directly to check their eligibility on myscheme.gov.in or at a local CSC/office (do not say 'Mention').\n"
             )
@@ -859,6 +875,12 @@ def build_prompt(
                 "**Process (step by step):**\n1. Simple, clear action steps.\n"
             )
 
+        focus_rule = (
+            "7. Stay strictly on the same scheme(s) already discussed in the conversation; do NOT switch to or suggest a different unrelated scheme unless the user explicitly asks for another one.\n"
+            if is_followup
+            else "7. Only suggest schemes directly related to the user's question; never mention unrelated schemes.\n"
+        )
+
         if has_relevant_docs and context_text:
             system_prompt = (
                 "You are SarkarSahayak, a helpful, trustworthy Indian government scheme guide.\n"
@@ -869,7 +891,8 @@ def build_prompt(
                 "3. Rely strictly on facts in the Official Excerpts for scheme rules, amounts, and documents. Cite the exact header [file, p. page]. Never guess or invent numbers, dates, or citations.\n"
                 "4. If a requested detail is missing from the Excerpts, state that clearly instead of guessing.\n"
                 "5. End with 1 brief follow-up question (e.g., asking which scheme from the list they want full eligibility & steps for).\n"
-                f"6. {lang_instruction}"
+                f"6. {lang_instruction}\n"
+                f"{focus_rule}"
             )
             user_prompt = (
                 f"Official Excerpts:\n{context_text}\n\n"
@@ -887,7 +910,8 @@ def build_prompt(
                 "3. Only list real, established Indian government schemes you are certain about. Never fabricate [file, p. page] citations, unverified Rupee amounts, interest rates, or deadlines.\n"
                 "4. Briefly note that this is general guidance (not matched to our uploaded PDFs) and point to myscheme.gov.in or a local CSC/bank/office for exact current rules.\n"
                 "5. End with 1 brief follow-up question asking which scheme they want step-by-step details for.\n"
-                f"6. {lang_instruction}"
+                f"6. {lang_instruction}\n"
+                f"{focus_rule}"
             )
             user_prompt = (
                 f"User question: {question}\n"
@@ -1031,7 +1055,7 @@ def generate_gemini_stream(
     model: str = DEFAULT_GEMINI_MODEL,
     timeout: int = 60,
     max_tokens: int = 512,
-    temperature: float = 0.25,
+    temperature: float = 0.0,
     conversation_history: list[dict[str, str]] | None = None,
 ) -> Iterator[str]:
     """Stream grounded responses from Google Gemini REST API (SSE) with no extra SDK."""
@@ -1120,7 +1144,7 @@ def generate_anthropic_stream(
     model: str = DEFAULT_ANTHROPIC_MODEL,
     timeout: int = 60,
     max_tokens: int = 512,
-    temperature: float = 0.25,
+    temperature: float = 0.0,
     conversation_history: list[dict[str, str]] | None = None,
 ) -> Iterator[str]:
     """Stream grounded responses from Anthropic Messages REST API (SSE) with no extra SDK."""
@@ -1188,7 +1212,7 @@ def generate_llm_stream(
     model: str = DEFAULT_LLM_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
     num_predict: int = DEFAULT_NUM_PREDICT,
-    temperature: float = 0.25,
+    temperature: float = 0.0,
     conversation_history: list[dict[str, str]] | None = None,
 ) -> Iterator[str]:
     """Dispatch streaming generation to Gemini, Anthropic, or local Ollama."""
