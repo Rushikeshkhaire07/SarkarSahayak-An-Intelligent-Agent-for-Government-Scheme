@@ -36,8 +36,6 @@ Python · PyMuPDF · Tesseract OCR · BGE-M3 (Ollama) · NumPy · rank-bm25 · `
 
 ## Architecture & Working Flow
 
-![SarkarSahayak Architecture](docs/architecture.jpg)
-
 ![SarkarSahayak Working Flow](docs/working_flow.jpg)
 
 ---
