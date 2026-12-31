@@ -26,17 +26,11 @@ A local-first RAG assistant that answers questions about government schemes in *
 
 
 
-
+---
 
 ## Stack
 
 Python · PyMuPDF · Tesseract OCR · BGE-M3 (Ollama) · NumPy · rank-bm25 · `bge-reranker-v2-m3` (INT8 ONNX) · Ollama · Streamlit
-
----
-
-## Architecture & Working Flow
-
-![SarkarSahayak Working Flow](docs/working_flow.jpg)
 
 ---
 
